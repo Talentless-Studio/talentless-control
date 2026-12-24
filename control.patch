@@ -1,0 +1,3839 @@
+diff --git a/README.md b/README.md
+index a096ebddc5aa9cfca635ef5cdbed8aa42440c15b..6af0d78f05cf6ba184e7f3b10150e0236ce28059 100644
+--- a/README.md
++++ b/README.md
+@@ -327,6 +327,8 @@ The companion shows what Freefall is doing at a glance:
+ 
+ In Background mode, Freefall checks that Cmd+A selected the entire text field before replacing its contents.
+ 
++On macOS, use Freefall’s own controls directly. Background input to the Freefall process and Accessibility actions on its own controls are refused.
++
+ Background mode is tested end to end against `FixtureApp`, a small test app in the package: Freefall typed into its search field and pressed Search, the result label read back "Results for Jev" through Accessibility, and the frontmost app stayed the same.
+ 
+ For scripts and CI there is a headless client with the same stack and no UI:
+@@ -379,7 +381,12 @@ Tools:
+ | `freefall_stop` | Stop the planner and cancel pending commands |
+ | `freefall_set_mode` | Switch between `dry-run`, `background`, `drive` and `guide` while idle |
+ 
+-Run `freefall serve` with the app connected and the MCP server drives the app through the same brain. With no app connected, it captures the screen itself and runs in dry-run only.
++Run `freefall serve` with the app connected and the MCP server drives the app through the same brain. By default, with no app connected, it can capture the screen itself and runs in dry-run only.
++
++Use `freefall mcp --require-app` to disable that local fallback, including with `--http`.
++The server can start before the app connects. While disconnected, tool calls return an error
++without starting local capture. Once the app connects, the next call uses its session.
++To limit capture to one application, also select it in Private mode in the app.
+ 
+ ## Use any model
+ 
+diff --git a/app/Sources/FreefallClient/Executor.swift b/app/Sources/FreefallClient/Executor.swift
+index eb795d14c535ea88373c678f346aaf5cfd617171..e37a6e9e7a0f6829d0921a006b17de5addcdcb15 100644
+--- a/app/Sources/FreefallClient/Executor.swift
++++ b/app/Sources/FreefallClient/Executor.swift
+@@ -409,6 +409,17 @@ public final class Executor {
+         }
+     }
+ 
++    // Our own AX actions can call AppKit on freefall.exec. Stop waits for
++    // this queue, so do not synchronously dispatch back to the main queue.
++    private func refuseOwnInput(_ planned: [OSEvent], cursor: CGPoint? = nil) -> ExecOutcome {
++        if !held.isEmpty && lastPID != ownPID {
++            releaseAll()
++            return ExecOutcome(ok: false, error: "target_changed", via: "none", planned: planned, cursor: cursor)
++        }
++        return ExecOutcome(ok: false, error: "bad_command: Freefall cannot operate its own controls. Open Settings manually.",
++                           via: "none", planned: planned, cursor: cursor)
++    }
++
+     func background(_ cmd: Command, planned: [OSEvent], planHeld: HeldState, cursor: CGPoint?, selection: SelectedAll?) -> ExecOutcome {
+         func fail(_ why: String) -> ExecOutcome { ExecOutcome(ok: false, error: why, via: "none", planned: planned, cursor: cursor) }
+ 
+@@ -427,6 +438,7 @@ public final class Executor {
+         }
+ 
+         guard let pid = targetPID(at: cursor) else { return fail("no_target_app") }
++        if pid == ownPID { return refuseOwnInput(planned, cursor: cursor) }
+         if !held.isEmpty && lastPID != pid {
+             releaseAll()
+             return fail("target_changed")
+@@ -481,6 +493,7 @@ public final class Executor {
+         var node: AXNode? = hit
+         for _ in 0..<4 {
+             guard let n = node else { break }
++            if n.pid == ownPID { return refuseOwnInput(planned, cursor: cursor) }
+             if n.isText {
+                 let t = clock.now()
+                 guard n.set(kAXFocusedAttribute, kCFBooleanTrue) else { return nil }
+@@ -635,7 +648,7 @@ public final class Executor {
+ 
+     /// Insert text into the focused text element of the app.
+     func axType(_ text: String, app: AXNode, planned: [OSEvent]) -> ExecOutcome? {
+-        let candidates = [app.focused, lastFocused].compactMap { $0 }.filter { $0.isText && $0.pid == app.pid }
++        let candidates = [app.focused, lastFocused].compactMap { $0 }.filter { $0.pid == app.pid && $0.isText }
+         guard let node = candidates.first else { return nil }
+         return axType(text, field: AXTextField(node), planned: planned)
+     }
+@@ -674,13 +687,14 @@ public final class Executor {
+ 
+     /// Return confirms and Escape cancels the focused element when it supports it.
+     func axPress(_ key: String, app: AXNode, planned: [OSEvent]) -> ExecOutcome? {
+-        guard let f = app.focused else { return nil }
+         let action: String
+         switch key {
+         case "return": action = kAXConfirmAction
+         case "escape": action = kAXCancelAction
+         default: return nil
+         }
++        guard let f = app.focused else { return nil }
++        if f.pid == ownPID { return refuseOwnInput(planned) }
+         guard f.actions.contains(action) else { return nil }
+         let t = clock.now()
+         guard f.perform(action) else { return nil }
+@@ -909,6 +923,7 @@ public final class Executor {
+         if mode == .guide && !cmd.isGuideSafe { return fail(Self.guideRefusal) }
+         guard let name = targetApp, let pid = Apps.find(name)?.processIdentifier else { return fail("no_target_app") }
+         guard expected.pid == pid, node.pid == pid else { return fail("off_target_element") }
++        if pid == ownPID, mode == .background || mode == .drive, !cmd.isShow { return refuseOwnInput([]) }
+         let now = ElementReader.snapshot(node)
+         if let why = ElementCheck.changed(expected, now) { return fail("stale_target", why) }
+         guard let now else { return fail("stale_target", "element gone") }
+diff --git a/app/Sources/FreefallCore/Protocol.swift b/app/Sources/FreefallCore/Protocol.swift
+index f5a89bce910555bdc45bb60dd2cc9dcd720dec72..dca781b22ee170275e7c58f58327ed7777fda896 100644
+--- a/app/Sources/FreefallCore/Protocol.swift
++++ b/app/Sources/FreefallCore/Protocol.swift
+@@ -40,6 +40,9 @@ public enum EventType {
+     public static let say = "say"
+     public static let taskUpdated = "task.updated"
+     public static let clockReport = "clock.report"
++    /// Our fork: the screen is wanted (an MCP observe, act, decide or task); a client that paused its capture
++    /// while nobody needed it captures again for `seconds`.
++    public static let captureWanted = "computer.capture.wanted"
+     public static let error = "error"
+ }
+ 
+@@ -434,6 +437,9 @@ public struct ClientState: Codable, Equatable, Sendable {
+     /// or no Accessibility access): the reason, and since when (session clock).
+     public var frames_held: String? = nil
+     public var frames_held_since: Double? = nil
++    /// Our fork: the client stopped capturing because nobody needs the screen; the brain asks for it
++    /// (computer.capture.wanted) and waits for a newer frame.
++    public var capture_paused: Bool? = nil
+     public init(held: [String], frontmostApp: String?, pointerX: Double, pointerY: Double, axFocus: (role: String, title: String)? = nil,
+                 focusContext: String? = nil, focusAfterCmd: String? = nil) {
+         self.held = held
+@@ -501,6 +507,12 @@ public enum AgentLabel: String, Codable, CaseIterable, Sendable {
+     case idle = "Idle"
+ }
+ 
++/// Our fork: `computer.capture.wanted`.
++public struct CaptureWanted: Codable, Equatable, Sendable {
++    public var seconds: Double
++    public init(seconds: Double) { self.seconds = seconds }
++}
++
+ public struct LabelUpdated: Codable, Equatable, Sendable {
+     public var label: String
+     public var detail: String?
+diff --git a/app/Tests/FreefallClientTests/InstantClientTests.swift b/app/Tests/FreefallClientTests/InstantClientTests.swift
+index 35d7d8d8321b312078f386a3d01d08348330d871..3a1b7ad68eb3c5e5dab875f7a4299035ade9d84f 100644
+--- a/app/Tests/FreefallClientTests/InstantClientTests.swift
++++ b/app/Tests/FreefallClientTests/InstantClientTests.swift
+@@ -26,6 +26,36 @@ import Testing
+         return e
+     }
+ 
++    /// #2488: opening our own app can leave its process as the target for the next keys.
++    @Test(arguments: [false, true])
++    func aBackgroundOpenNeverPostsToOurOwnProcess(late: Bool) {
++        let poster = RecordingPoster()
++        let e = Executor(mode: .background, poster: poster)
++        e.preferAX = false  // event fallback must also refuse
++        e.resolveOpen = { _ in .app(path: "/tmp/Freefall.app") }
++        e.performOpen = { _, _ in nil }
++        let own = ProcessInfo.processInfo.processIdentifier
++        var ready = !late
++        e.runningPID = { _ in ready ? own : nil }
++        #expect(e.execute(.open(target: "Freefall"), mapping: nil).ok)
++        ready = true
++        for cmd in [Command.press(keys: ["cmd", ","]), .type(text: "hello")] {
++            let result = e.execute(cmd, mapping: nil)
++            #expect(!result.ok && result.via == "none" && result.error?.contains("own controls") == true)
++            #expect(e.lastPID == own)  // the next key must not fall through to another app
++        }
++        #expect(poster.log.isEmpty && e.held.isEmpty)
++    }
++
++    @MainActor @Test func anOwnAXHitRefusesInsteadOfFallingBackToAClick() {
++        let poster = RecordingPoster()
++        let e = Executor(mode: .background, poster: poster)
++        let own = AXNode.application(pid: ProcessInfo.processInfo.processIdentifier)
++        let result = e.axClick(own, planned: [], cursor: .zero)
++        #expect(result?.ok == false && result?.via == "none")
++        #expect(poster.log.isEmpty)
++    }
++
+     @Test func webAndDraftUseOnlyTheWorkspace() throws {
+         let opens = Opens()
+         for (address, kind) in [("https://example.com", "url"), ("http://example.com/a", "url"),
+diff --git a/protocol/freefall-protocol.v1.json b/protocol/freefall-protocol.v1.json
+index 9b1f586bfc829456f9cd4d809cb823dee9012c10..daf01b624cc7287923f4d4d5aec52ef6fd089f05 100644
+--- a/protocol/freefall-protocol.v1.json
++++ b/protocol/freefall-protocol.v1.json
+@@ -76,7 +76,7 @@
+           "live.start", "live.stop", "ax.result", "ax.elements", "memory.set", "answer.insert", "draw.event", "routines.set",
+           "session.created", "computer.label.updated", "computer.commands", "computer.safety.started",
+           "computer.safety.finished", "confirm.request", "ink.draw", "say", "task.updated", "clock.report", "error",
+-          "live.state", "live.transcript", "live.activity", "ax.query"
++          "live.state", "live.transcript", "live.activity", "ax.query", "computer.capture.wanted"
+         ]},
+         "id": {"type": "string", "minLength": 1, "maxLength": 128},
+         "session": {"type": ["string", "null"], "maxLength": 128},
+@@ -103,6 +103,7 @@
+         {"if": {"properties": {"type": {"const": "draw.event"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/DrawEvent"}}}},
+         {"if": {"properties": {"type": {"const": "session.created"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/SessionCreated"}}}},
+         {"if": {"properties": {"type": {"const": "computer.label.updated"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/LabelUpdated"}}}},
++        {"if": {"properties": {"type": {"const": "computer.capture.wanted"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/CaptureWanted"}}}},
+         {"if": {"properties": {"type": {"const": "computer.commands"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/Commands"}}}},
+         {"if": {"properties": {"type": {"enum": ["computer.safety.started", "computer.safety.finished"]}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/SafetyEvent"}}}},
+         {"if": {"properties": {"type": {"const": "confirm.request"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/ConfirmRequest"}}}},
+@@ -294,7 +295,8 @@
+                      "description": "The focused element of the target app (the frontmost app without a target): what Space or Return would press. title is its name (title, description, placeholder, help, else its nearest named ancestor); context is the title and text of the dialog around it. Never a value.",
+                      "properties": {"role": {"type": "string"}, "title": {"type": "string"}, "context": {"type": "string"}, "after_cmd": {"type": "string", "description": "cmd_id of the last command the client had run when it read this focus; the brain ignores a focus read that a later focus-moving command may have made stale."}}},
+         "frames_held": {"type": "string", "maxLength": 200, "description": "Present while the client has held every frame for about 2 s because it cannot hide a password field or has no Accessibility access: the reason. The brain starts no turn and Live acts on nothing until it is gone and a newer frame arrives."},
+-        "frames_held_since": {"type": "number", "description": "Session clock time the hold began."}
++        "frames_held_since": {"type": "number", "description": "Session clock time the hold began."},
++        "capture_paused": {"type": "boolean", "description": "Our fork: the client stopped capturing because nobody needs the screen. A request for the screen sends computer.capture.wanted and waits for a frame newer than the request."}
+       },
+       "examples": [{"held": [], "frontmost_app": null, "pointer": {"x": 600, "y": 400}}]
+     },
+@@ -386,6 +388,13 @@
+       },
+       "examples": [{"session": "s_1", "brain": "freefall/0.2", "provider": "fake:demo", "decider": "local", "stt": "off", "voice_local": false}]
+     },
++    "CaptureWanted": {
++      "x-events": ["computer.capture.wanted"], "x-direction": "brain-to-client", "x-swift": "CaptureWanted",
++      "description": "Our fork: something asked for the screen (MCP observe, act, decide or a task). A client that paused its capture captures again and keeps capturing for `seconds` after the last one.",
++      "type": "object", "required": ["seconds"], "additionalProperties": false,
++      "properties": {"seconds": {"type": "number", "minimum": 0}},
++      "examples": [{"seconds": 120}]
++    },
+     "LabelUpdated": {
+       "x-events": ["computer.label.updated"], "x-direction": "brain-to-client", "x-swift": "LabelUpdated",
+       "type": "object", "required": ["label"], "additionalProperties": false,
+diff --git a/src/freefall/audio/stt.py b/src/freefall/audio/stt.py
+index 55d0002332104ce1d98ab57f95341c4bad1f70de..542121f9879d48528e5d3929ad8f012129efa9e5 100644
+--- a/src/freefall/audio/stt.py
++++ b/src/freefall/audio/stt.py
+@@ -225,21 +225,24 @@ def loopback_url(url: str) -> str:
+ 
+     Only literal 127.0.0.0/8 or ::1 pass: a name such as "localhost" could be
+     pointed elsewhere in /etc/hosts, and anything else would send the audio
+-    off the Mac."""
++    off the Mac. Errors never echo the raw URL, which may carry credentials."""
+     try:
+         u = httpx.URL(url)
+-    except Exception as exc:
+-        raise LocalURLError(f"bad local speech-to-text URL {url!r}") from exc
++    except Exception:
++        raise LocalURLError("bad local speech-to-text URL") from None
++    # Check credentials first so no later error can echo them.
++    if u.userinfo:
++        raise LocalURLError("local speech-to-text URL must not carry a user name or password")
+     if u.scheme not in {"http", "https"} or not u.host:
+-        raise LocalURLError(f"local speech-to-text URL must be http://127.0.0.1:PORT/v1, got {url!r}")
++        raise LocalURLError(
++            f"local speech-to-text URL must be http://127.0.0.1:PORT/v1 (got scheme {u.scheme or 'none'!r})"
++        )
+     try:
+         ok = ipaddress.ip_address(u.host).is_loopback
+     except ValueError:
+         ok = False
+     if not ok:
+         raise LocalURLError(f"local speech-to-text must listen on 127.0.0.1 (this Mac only), got host {u.host!r}")
+-    if u.userinfo:
+-        raise LocalURLError("local speech-to-text URL must not carry a user name or password")
+     return str(u).rstrip("/")
+ 
+ 
+diff --git a/src/freefall/brain/loop.py b/src/freefall/brain/loop.py
+index 665557b17998a8ba2fcb4b297a976781f4cddb5d..6bbb7793d5dc594dcd53ef2d2a8a7a9deca5d12e 100644
+--- a/src/freefall/brain/loop.py
++++ b/src/freefall/brain/loop.py
+@@ -110,6 +110,16 @@ BACKGROUND_OPENED = (
+     "again to bring it forward; carry on with the task, or write done if opening it was the task."
+ )
+ 
++# Drive counterpart: the app should now be in front. Without this note a
++# planner that is told only to "open Safari" can keep writing the same
++# open line turn after turn (its screenshot already shows Safari), and
++# every re-activation blinking a caret or clock resets the repeat guard.
++DRIVE_OPENED = (
++    "{line} ran and {app} should now be in front. Do not open it again: "
++    "if opening it was the whole task, write done now. Otherwise carry on "
++    "with the next step of the task from the screenshot."
++)
++
+ # Roles that keep keyboard focus once clicked or pressed (Return there
+ # submits the field's form or does nothing; it presses no button).
+ # "field" and "combobox": the roles the Rust clients (Windows, Linux) report.
+@@ -208,6 +218,7 @@ class BrainConfig:
+     # The model sees its own drawings in the screenshots (the client lets
+     # the drawing layer into capture). The prompt says which marks are its own.
+     draw_visible: bool = False
++    fill: bool = False  # our fork: the client runs `fill #N` (capability `elements.fill`)
+     # The Freefall app client runs the lines: it can `open "Name"` (prompt.py).
+     app_client: bool = False
+     # Background mode: input goes to one app's pid, so global shortcuts
+@@ -598,8 +609,12 @@ class Brain:
+             async with asyncio.timeout(8.0):
+                 answers = await self.decider.decide(questions, text=text, images=list(images))
+         except Exception as exc:
+-            self.print(f"decide {','.join(q.name for q in questions)} failed: {type(exc).__name__}: {str(exc)[:120]}")
+-            self._log("decision_error", questions=[q.name for q in questions], error=str(exc)[:300])
++            # error_text, as every other error log in this file: a decision
++            # backend's HTTP error carries the request URL, and a base_url can
++            # hold a key in its path, which is why cli.py keeps base_urls out
++            # of this same log.
++            self.print(f"decide {','.join(q.name for q in questions)} failed: {error_text(exc, limit=120)}")
++            self._log("decision_error", questions=[q.name for q in questions], error=error_text(exc, limit=300))
+             return None
+         ms = (time.perf_counter() - t0) * 1000
+         self._log(
+@@ -928,7 +943,11 @@ class Brain:
+             and self._pointer_at is not None
+         ):
+             out.append(self._hit(*self._pointer_at))
+-        elif focus_key or (v == "type" and any(c in a["text"] for c in " \n\r")):
++        elif focus_key or v == "type":
++            # A space or line break presses whatever takes focus, and any
++            # typing lands in the focused field all the same: both read the
++            # focused element (the gate asks on credential names or the
++            # app's secure mark; it does not deny on focus targets).
+             out += self._focused()
+         targets = [e for e in out if e]
+         # Planned state after this line.
+@@ -1513,6 +1532,10 @@ class Brain:
+                 # model opened the app again and again ("switch to safari"
+                 # repeated for 23 s, public benchmark).
+                 self.feedback.append(BACKGROUND_OPENED.format(line=cmd.as_written))
++            elif not self.cfg.background and res.opened_kind in (None, "app"):
++                self.feedback.append(
++                    DRIVE_OPENED.format(line=cmd.as_written, app=self._opened or cmd.args["text"])
++                )
+         if res.error:
+             timing.extra["error"] = res.error
+             self._not_run(cmd)
+@@ -1795,6 +1818,7 @@ class Brain:
+             app_client=self.cfg.app_client,
+             draw=self.cfg.draw,
+             draw_visible=self.cfg.draw_visible,
++            fill=self.cfg.fill,
+         )
+         messages = [Message("system", prompt), Message("user", context)]
+         self.print(
+@@ -1932,6 +1956,13 @@ class Brain:
+                     self.print(f"reply incomplete: {guard.missing} chunk(s) arrived after a gap that never filled")
+                     self._log("stream_gap", turn=turn, waiting=guard.missing)
+                     self.feedback.append("Part of your reply was lost in transit; the lines after it did not run.")
++                elif guard.replay_incomplete and parser.buffer.strip():
++                    # EOF belongs to the retry. It cannot finish a line left by the previous attempt.
++                    self._log("stream_short_replay", turn=turn)
++                    self.feedback.append(
++                        "Your retry ended before repeating the unfinished line. That line did not run. "
++                        "Look at the new screenshot and plan from there."
++                    )
+                 elif not guard.text.strip() and not self._stopping():
+                     # A stream of role or usage events can end normally. Sending
+                     # the screen again with command feedback would waste a turn.
+@@ -2043,6 +2074,16 @@ class Brain:
+         # Counted, not timed: a changed frame pushed during the turn can carry
+         # the same clock reading as the turn's start where the clock is coarse.
+         moved = changes0 is not None and getattr(self.ring, "changes", changes0) > changes0
++        # Re-opening the app that is already open is not progress, even when
++        # the re-activation moves a caret or a clock and the ring counts a
++        # changed frame: a turn that only repeats the same open line must
++        # still trip the guard instead of looping until the user stops it.
++        if (
++            acts == self._prev_actions
++            and self._opened is not None
++            and all(a.strip().lower().startswith("open ") for a in acts)
++        ):
++            moved = False
+         if acts == self._prev_actions and not moved:
+             self._repeat_streak += 1
+         else:
+@@ -2149,6 +2190,12 @@ class Brain:
+             return False
+         return rect[2] * rect[3] < self.cfg.replan_min_area * f.width * f.height
+ 
++    async def _wait_reaction(self):
++        """The first sign that the screen shows the last command, or None in time."""
++        return await self.ring.wait_change_after(
++            self._last_dispatch_t, self.cfg.app_response_timeout_s, client_t=self._last_dispatch_client_t
++        )
++
+     async def _settle(self) -> bool:
+         """Wait (bounded) until the screen shows a reaction to our last action.
+         True when a click or a Return since the last settle changed nothing on
+@@ -2160,9 +2207,7 @@ class Brain:
+         when each frame was captured, that frame counts (ring.shows_after)."""
+         no_change = False
+         if not self.cfg.dry_run and self._last_dispatch_t is not None:
+-            changed = await self.ring.wait_change_after(
+-                self._last_dispatch_t, self.cfg.app_response_timeout_s, client_t=self._last_dispatch_client_t
+-            )
++            changed = await self._wait_reaction()
+             moved = self._moved_since_mutation(self._last_posted_client_t)
+             if changed is None and not moved and self._last_mutating_cmd is not None:
+                 cmd = self._last_mutating_cmd
+@@ -2447,6 +2492,9 @@ class Brain:
+                     reread = True
+                     self.print(f"model reply unreadable ({error_text(exc, limit=200)}); planning this turn once more")
+                     self._log("turn_retry", turn=turn, error=error_text(exc, limit=500))
++                    # _turn took the previous turn's feedback with it; the
++                    # retried turn gets it back before the retry note.
++                    self.feedback = feedback_before + [f for f in self.feedback if f not in feedback_before]
+                     self.feedback.append(
+                         "Your last reply could not be read by the model server. Answer in plain command "
+                         "lines only, one per line, with no XML or tool-call markup."
+diff --git a/src/freefall/brain/prompt.py b/src/freefall/brain/prompt.py
+index 9cd6383f7af22868f4142a4640d464ca8f93580f..2b69c14804e46dad08f78351d277d317674b019a 100644
+--- a/src/freefall/brain/prompt.py
++++ b/src/freefall/brain/prompt.py
+@@ -166,6 +166,13 @@ focus #N                  (focus element #N)
+ """
+ 
+ 
++# Our fork (Studio Control, capability `elements.fill`).
++FILL_PROMPT = """fill #N "text"            (replace everything in field #N with the text, in one step)
++- When field #N already holds text you do not want to keep, use fill, never cmd+a and typing.
++- Plain type and press return need a text field you have just typed into with type #N or fill #N. Without one (a calculator, a keypad, a player, a dialog) press the buttons by number, the "=" or OK button too: blind keys may not arrive, and a blind return stops to ask the user.
++"""
++
++
+ GUIDE_PROMPT = """You are Freefall in Guide mode: a patient teacher with a pen who shows the user how to do things on their Mac. In this mode you never operate the computer. You answer in writing, point and draw on the screen; the user does the clicking and typing. Click, key, typing and focus lines are refused.
+ 
+ Reply with command lines ONLY: one command per line, no prose, no numbering, no markdown, no code fences.
+@@ -261,6 +268,7 @@ def system_prompt(
+     app_client: bool = False,
+     draw: bool = True,
+     draw_visible: bool = False,
++    fill: bool = False,
+ ) -> str:
+     """The planner prompt in the coordinate space the model writes.
+ 
+@@ -296,7 +304,7 @@ def system_prompt(
+     if guide:
+         el = (GUIDE_ELEMENT_PROMPT + (DRAW_ELEMENT_PROMPT if draw else "")) if elements else ""
+         return prompt + el + seen + _language_hint(language)
+-    el = (ELEMENT_PROMPT + (DRAW_ELEMENT_PROMPT if draw else "")) if elements else ""
++    el = (ELEMENT_PROMPT + (FILL_PROMPT if fill else "") + (DRAW_ELEMENT_PROMPT if draw else "")) if elements else ""
+     return prompt + el + (POINT_PROMPT if pointer else "") + seen + _language_hint(language)
+ 
+ 
+diff --git a/src/freefall/brain/stream_guard.py b/src/freefall/brain/stream_guard.py
+index 8a2cc5c18e53fd15113fc48632602cf9ec39101b..63f8241f2f384b12f987a807bf78f0ba7b01d5c6 100644
+--- a/src/freefall/brain/stream_guard.py
++++ b/src/freefall/brain/stream_guard.py
+@@ -40,6 +40,11 @@ class StreamGuard:
+         self.restarts = 0  # attempts after the first
+         self.diverged: str | None = None  # why the stream cannot be trusted
+ 
++    @property
++    def replay_incomplete(self) -> bool:
++        """The latest attempt has not confirmed all text passed to the parser."""
++        return len(self._got) < len(self.text)
++
+     @property
+     def missing(self) -> int:
+         """Chunks still waiting for a gap that was never filled."""
+@@ -63,6 +68,8 @@ class StreamGuard:
+         o, s = chunk.offset, str(chunk)
+         if o < 0:
+             return self._stop("a chunk with a negative offset")
++        if not s:
++            return ""
+         end = o + len(s)
+         have = len(self._got)
+         if end <= have:
+@@ -71,12 +78,16 @@ class StreamGuard:
+             self.repeats += 1
+             return ""
+         if o > have:
+-            if self._pending.get(o, s) != s:
+-                return self._stop("the same part of the reply arrived with different text")
+-            if o in self._pending:
+-                self.repeats += 1
+-                return ""
+-            if len(self._pending) >= MAX_PENDING:
++            pending = self._pending.get(o)
++            if pending is not None:
++                # A replay can end at a different boundary. Keep the longer
++                # fragment if the two agree on their overlap.
++                if pending.startswith(s):
++                    self.repeats += 1
++                    return ""
++                if not s.startswith(pending):
++                    return self._stop("the same part of the reply arrived with different text")
++            elif len(self._pending) >= MAX_PENDING:
+                 return self._stop("too many chunks out of order")
+             self._pending[o] = s
+             self.reordered += 1
+diff --git a/src/freefall/cli.py b/src/freefall/cli.py
+index 590291d5977533f6052a95fae2d5ac1f0ed74c02..8b6365c2ede91a9adf8fa713bb0f76bd6a0d517b 100644
+--- a/src/freefall/cli.py
++++ b/src/freefall/cli.py
+@@ -129,6 +129,7 @@ def _key_vendor(spec: str) -> str | None:
+         "whisper-local",
+         "chatgpt",
+         "codex",
++        "claude-code",
+         "parakeet",
+         "canary",
+         "whisper",
+@@ -705,7 +706,7 @@ def voice_check(cfg: Config, probe=None) -> tuple[str, str | None]:
+         return line, None
+     if status.startswith("REFUSED"):
+         return line, (
+-            f"The local speech-to-text URL is not on this Mac ({base}). Set "
++            "The local speech-to-text URL is not on this Mac or was refused. Set "
+             "FREEFALL_WHISPER_LOCAL_BASE_URL=http://127.0.0.1:8178/v1."
+         )
+     return line, (
+@@ -1576,6 +1577,11 @@ def build_parser() -> argparse.ArgumentParser:
+     speech.set_defaults(func=cmd_speech_model)
+     mcp = sub.add_parser("mcp", help="expose local brain tools over stdio or HTTP")
+     mcp.add_argument("--http", metavar="127.0.0.1:8766")
++    mcp.add_argument(
++        "--require-app",
++        action="store_true",
++        help="refuse tool calls without a connected app instead of capturing the screen locally",
++    )
+     mcp.set_defaults(func=cmd_mcp)
+     from .update import add_parser as add_update_parser
+ 
+@@ -1926,7 +1932,7 @@ def cmd_speech_model(args):
+ def cmd_mcp(args):
+     from .mcp import run
+ 
+-    run(args.http)
++    run(args.http, require_app=args.require_app)
+ 
+ 
+ def main(argv: list[str] | None = None) -> int:
+diff --git a/src/freefall/commands.py b/src/freefall/commands.py
+index bfff0456df79b3861f8223f391f6e467858dc94a..bc0b8a50d341502cb7b2f0936b1ceeb4c183e3e8 100644
+--- a/src/freefall/commands.py
++++ b/src/freefall/commands.py
+@@ -14,7 +14,7 @@ One command per line; a line is executed as soon as its newline arrives.
+     copy X Y W H        (copy that part of the screenshot to the clipboard as
+                          an image; the brain crops the frame, the client only
+                          puts the picture on the clipboard)
+-    press #N | click #N  type #N "text"  focus #N   (act on element N of the
++    press #N | click #N  type #N "text"  fill #N "text"  focus #N   (act on element N of the
+                                                      accessibility table)
+     point X Y ["label"] | point #N ["label"]        (Guide: show, never act)
+     circle X Y R    arrow X1 Y1 X2 Y2    highlight X Y W H    clear
+@@ -51,6 +51,7 @@ VERBS = {
+     "drag",
+     "scroll",
+     "type",
++    "fill",
+     "press",
+     "hold",
+     "release",
+@@ -298,7 +299,7 @@ def _label(tail: str) -> str | None:
+ 
+ 
+ def _element_line(verb: str, verb_raw: str, verb_word: str, rest: str, raw: str, index: int, elements) -> Parsed | None:
+-    """`press #N`, `click #N`, `type #N "text"`, `focus #N`, `point #N "label"`."""
++    """`press #N`, `click #N`, `type #N "text"`, `fill #N "text"`, `focus #N`, `point #N "label"`."""
+ 
+     def bad(reason: str) -> Rejected:
+         return Rejected(raw=raw, reason=reason, index=index)
+@@ -328,12 +329,12 @@ def _element_line(verb: str, verb_raw: str, verb_word: str, rest: str, raw: str,
+         if tail.startswith(":"):
+             tail = tail[1:].strip()
+         if not (len(tail) >= 2 and tail[0] in "\"'" and tail[-1] == tail[0]):
+-            return bad('type #N needs quoted text: type #N "text"')
++            return bad(f'{verb} #N needs quoted text: {verb} #N "text"')
+         text = _unquote(tail)
+         if not text:
+-            return bad("type needs text")
++            return bad(f"{verb} needs text")
+         if len(text) > MAX_TYPE_CHARS:
+-            return bad(f"type text longer than {MAX_TYPE_CHARS} chars")
++            return bad(f"{verb} text longer than {MAX_TYPE_CHARS} chars")
+         kind = "el_type"
+     if elements is None:
+         return bad("no element table this turn; use coordinates")
+@@ -350,7 +351,9 @@ def _element_line(verb: str, verb_raw: str, verb_word: str, rest: str, raw: str,
+         line = f"{'focus' if kind == 'el_focus' else 'press'} #{n}"
+     else:
+         args["text"] = text
+-        line = f"type #{n} {quote(text)}"
++        if verb == "fill":
++            args["replace"] = True  # our fork: the text takes the place of what the field held
++        line = f"{verb} #{n} {quote(text)}"
+     return Command(kind, args, line, index, source=raw if raw != line else None)
+ 
+ 
+@@ -395,7 +398,7 @@ def parse_line(
+             return None if verb_word[0].isupper() else bad("ink needs a shape: box, circle, arrow, line, pen, clear...")
+         verb, rest = sub_verb, sub.group(2).strip()
+ 
+-    if verb == "focus" or (verb in {"press", "click", "type", "point"} and rest.startswith("#")):
++    if verb in {"focus", "fill"} or (verb in {"press", "click", "type", "point"} and rest.startswith("#")):
+         return _element_line(verb, verb_raw, m.group(1), rest, raw, index, elements)
+ 
+     if verb == "point" and re.match(_NUM, rest):
+diff --git a/src/freefall/config.py b/src/freefall/config.py
+index 3527796a6d87e2b4b2fe9b8ff7cc3377c21e76d5..f892b0deaaecf72cc1e6f250fda0b62a90adc1ba 100644
+--- a/src/freefall/config.py
++++ b/src/freefall/config.py
+@@ -90,6 +90,7 @@ CWD_CONFIG_UNTRUSTED = frozenset(
+         # pick (safety/egress.py).
+         "allowed_providers",
+         "allowed_deciders",
++        "fast_provider",
+         "risk_check",
+         "risk_threshold",
+         "risk_timeout_s",
+@@ -223,14 +224,27 @@ class Config:
+     # credentials). False: ask only before quit and close shortcuts; deny
+     # rules still apply. Only the app
+     # that started this brain can turn it off per session (session.create
+-    # `confirmations: false`); other clients can only turn it on.
++    # `confirmations: false`); other clients can only turn it on. The
++    # credentials floor (a credential, payment, identity or recovery field,
++    # by name or the app's secure mark) asks through this switch too: off,
++    # it allows like any other confirm.
+     confirmations: bool = True
++    # Our fork (Master Hub): how long a risky line waits for an answer, from the app's countdown or from the
++    # phone (control ops `confirmations` / `confirm`). A push, unlocking the phone and Face ID need more than 60 s.
++    confirm_timeout_s: int = 60
++    # Our fork: questions raised by a control-socket `act` (a Master Hub turn) go only to the control socket, not
++    # to the app's pill: the app caps its countdown at 10 s and a time-out there answers no, before a phone could.
++    confirm_via_control: bool = False
+     # Providers and deciders an MCP caller (freefall_run_task) or the client's
+     # live.start may choose besides `provider`, `decider` and `live_provider`
+     # (safety/egress.py). Local ones are always allowed. An entry without a
+     # model ("openrouter") allows any model of that vendor.
+     allowed_providers: list[str] = field(default_factory=list)
+     allowed_deciders: list[str] = field(default_factory=list)
++    # Our fork (Master Hub): the planner of `freefall_do`, a short goal handed over whole by an agent. The brain
++    # then looks and acts in its own fast loop instead of one agent turn per click. "" = `provider`.
++    # "claude-code:claude-sonnet-5-6" = the owner's Claude Code, no key.
++    fast_provider: str = ""
+     # Drive mode (real mouse and keyboard) for clients other than the app
+     # that started this brain. Off: their drive_consent is ignored. The app
+     # that started the brain sets it per session (public #958).
+@@ -363,6 +377,16 @@ class Config:
+         """Config for logs. Contains env var names only, never values."""
+         out = {f.name: getattr(self, f.name) for f in fields(self)}
+         out["named"] = sorted(self.named)  # JSON has no sets
++        # A URL-valued field carries its credential inline, so "env var names
++        # only" was not true of it: `pointer` and `dexter_url` reached the run
++        # log whole, and point/dexter.py refuses that exact shape afterwards
++        # ("must not carry a user or password"). redact keeps the host, which
++        # is the part worth logging, and leaves a port alone.
++        from .redact import redact  # local, as remember_env below
++
++        for key, value in out.items():
++            if isinstance(value, str) and "://" in value:
++                out[key] = redact(value)
+         return out
+ 
+ 
+diff --git a/src/freefall/decide/jev.py b/src/freefall/decide/jev.py
+index f3d4bc9ff362b676db10ff2ac661a37fb1337535..814a16a9c2e0857f17f17150e6aa528f64c7a046 100644
+--- a/src/freefall/decide/jev.py
++++ b/src/freefall/decide/jev.py
+@@ -13,6 +13,7 @@ from uuid import uuid4
+ 
+ import httpx
+ 
++from .base import MalformedDecision
+ from .structured import answers, levels, validate
+ 
+ 
+@@ -95,8 +96,13 @@ class JevDecider:
+                 json=body,
+                 headers=headers,
+             )
+-            response.raise_for_status()
+-            return systemone_answers(questions, response.json(), self.name, start)
++            if response.status_code >= 400:
++                raise MalformedDecision(f"Decisions server answered HTTP {response.status_code}")
++            try:
++                return systemone_answers(questions, response.json(), self.name, start)
++            except (ValueError, RecursionError):
++                # JSONDecodeError is a ValueError; so is every shape check.
++                raise MalformedDecision("Decisions server sent no usable answers") from None
+ 
+ 
+ def create(model, config):
+diff --git a/src/freefall/decide/local.py b/src/freefall/decide/local.py
+index b0aed53bf1cfdba4c269246f82a5908a1d48ac24..d7acd06e0ce098ca8be569e0352270294fcc4936 100644
+--- a/src/freefall/decide/local.py
++++ b/src/freefall/decide/local.py
+@@ -108,8 +108,11 @@ IMPERATIVE_I18N_PLAIN = re.compile(
+ )
+ 
+ 
+-# Invisible characters an app (or a page) can put inside a word: zero-width
+-# space, joiners, word joiner, BOM, soft hyphen, and the other format marks.
++# Invisible characters an app (or a page) can put inside a word that are not
++# Unicode format characters: the Hangul and halfwidth fillers, the combining
++# grapheme joiner, the Mongolian and standard variation selectors. The format
++# characters themselves are dropped by category in normalize(), so this list
++# does not have to name them.
+ _INVISIBLE = re.compile(
+     "[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u202a-\u202e"
+     "\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0]"
+@@ -156,6 +159,43 @@ _LOOKALIKES = str.maketrans(
+         "χ": "x",
+         "ϲ": "c",
+         "ϳ": "j",
++        # Latin-block letters drawn as plain ASCII ones. The Cyrillic and
++        # Greek twins of these shapes are above, so without these a
++        # spoofing is only a matter of picking the Latin spelling: "pɑssword"
++        # read as neither a risk word nor a sensitive field, while
++        # "pаssword" with the Cyrillic glyph read as both. gate.fast_name_ok
++        # refuses a name that mixes Latin with Cyrillic, and these are
++        # Latin by name, so they went through the script check untouched.
++        "ɑ": "a",
++        "ɡ": "g",
++        "ɩ": "i",
++        "ı": "i",
++        "ȷ": "j",
++        "ɛ": "e",
++        "ɔ": "o",
++        # Small capitals, which read as the capital letters they copy.
++        "ᴀ": "a",
++        "ʙ": "b",
++        "ᴄ": "c",
++        "ᴅ": "d",
++        "ᴇ": "e",
++        "ɢ": "g",
++        "ʜ": "h",
++        "ɪ": "i",
++        "ᴊ": "j",
++        "ᴋ": "k",
++        "ʟ": "l",
++        "ᴍ": "m",
++        "ɴ": "n",
++        "ᴏ": "o",
++        "ᴘ": "p",
++        "ʀ": "r",
++        "ᴛ": "t",
++        "ᴜ": "u",
++        "ᴠ": "v",
++        "ᴡ": "w",
++        "ʏ": "y",
++        "ᴢ": "z",
+     }
+ )
+ 
+@@ -165,7 +205,15 @@ def normalize(text: str) -> str:
+     Ｓｅｎｄ, math 𝐒𝐞𝐧𝐝 and ligatures become Send; decomposed accents are
+     composed), case folded (Paßwort becomes passwort) and invisible
+     characters dropped."""
+-    return _INVISIBLE.sub("", unicodedata.normalize("NFKC", text)).casefold()
++    folded = unicodedata.normalize("NFKC", text)
++    # By category, not by a list: a format character is invisible wherever it
++    # comes from, and only 29 of the 170 are named above. The TAG block alone
++    # (U+E0020 to U+E007F) is 96 of them, so a page that labels its button
++    # "De<U+E0041>lete" renders Delete and used to read as a name the risky
++    # check had never seen.
++    if any(unicodedata.category(c) == "Cf" for c in folded):
++        folded = "".join(c for c in folded if unicodedata.category(c) != "Cf")
++    return _INVISIBLE.sub("", folded).casefold()
+ 
+ 
+ def strip_marks(text: str) -> str:
+@@ -181,12 +229,34 @@ def strip_marks(text: str) -> str:
+ _MARKED_SAFE = re.compile(r"\bpagó\b")
+ 
+ 
++# A case change inside a name is a word break the spelling carries.
++# sendButton holds the words send and Button. APIKey holds API and Key.
++_CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
++
++
++def split_camel(text: str) -> str:
++    """`text` with a space at each case change inside a word."""
++    return _CAMEL.sub(" ", text)
++
++
+ def readings(text: str) -> list[str]:
+-    """`text` the four ways `risky` reads it: normalized, without combining
+-    marks, and both with Cyrillic and Greek lookalike letters taken as Latin."""
+-    n = normalize(text)
+-    s = strip_marks(n)
+-    return [n, s, n.translate(_LOOKALIKES), s.translate(_LOOKALIKES)]
++    """`text` the ways `risky` reads it: normalized and without combining
++    marks and both with Cyrillic and Greek lookalike letters taken as Latin.
++    A camelCase name is read as written and with a space at each case change
++    so apiKey is also read as api Key.
++
++    An underscore is read as a space here for the reason `risky` gives: it is
++    a word character, so a word boundary never finds the word in an
++    accessibility id. SENSITIVE_FIELD ends in \b(pin|key|keys|id|ids|dob|otp)\b,
++    which `ssh_key` and `my_pin` walked straight past."""
++    out: list[str] = []
++    for form in (text, split_camel(text)):
++        n = normalize(form).replace("_", " ")
++        s = strip_marks(n)
++        for reading in (n, s, n.translate(_LOOKALIKES), s.translate(_LOOKALIKES)):
++            if reading not in out:
++                out.append(reading)
++    return out
+ 
+ 
+ def _match(text: str) -> bool:
+@@ -202,11 +272,14 @@ def risky(text: str) -> bool:
+ 
+     An underscore is read as a space: it is a word character, so the word
+     boundary never found the word in an accessibility id such as
+-    `send_button`, the only name an unlabelled icon button has."""
+-    n = normalize(text).replace("_", " ")
+-    for t in (n, strip_marks(_MARKED_SAFE.sub(" ", n))):
+-        if _match(t) or _match(t.translate(_LOOKALIKES)):
+-            return True
++    `send_button`, the only name an unlabelled icon button has. A camelCase
++    name is also read with a space at each case change so sendButton reads
++    as send Button and deleteAll reads as delete All."""
++    for form in (text, split_camel(text)):
++        n = normalize(form).replace("_", " ")
++        for t in (n, strip_marks(_MARKED_SAFE.sub(" ", n))):
++            if _match(t) or _match(t.translate(_LOOKALIKES)):
++                return True
+     return False
+ 
+ 
+diff --git a/src/freefall/decide/openai_decisions.py b/src/freefall/decide/openai_decisions.py
+index 717bba603336acbb03aa4c51d1a91d060642638e..95fe0b8afaf7d8e01918413f8a9e3583b14a01a3 100644
+--- a/src/freefall/decide/openai_decisions.py
++++ b/src/freefall/decide/openai_decisions.py
+@@ -7,6 +7,7 @@ import httpx
+ 
+ from ..providers._http import client
+ from ..providers.openai_responses import image_part
++from .base import MalformedDecision
+ from .structured import answers, levels, validate
+ 
+ 
+@@ -49,8 +50,13 @@ class OpenAIDecisions:
+             headers={"Authorization": f"Bearer {key}"},
+             timeout=httpx.Timeout(30.0, connect=10.0),
+         )
+-        response.raise_for_status()
+-        return answers(questions, response.json()["answers"], self.name, start)
++        if response.status_code >= 400:
++            raise MalformedDecision(f"Decisions answered HTTP {response.status_code}")
++        try:
++            return answers(questions, response.json()["answers"], self.name, start)
++        except (ValueError, KeyError, RecursionError):
++            # JSONDecodeError is a ValueError; a missing answers key is a KeyError.
++            raise MalformedDecision("Decisions sent no usable answers") from None
+ 
+ 
+ def create(model, config):
+diff --git a/src/freefall/decide/structured.py b/src/freefall/decide/structured.py
+index c726666a6f1a3363d9f4bccbca6f45b871a94927..22ffd1c338fb7226cda726a5eb98514fa172cd12 100644
+--- a/src/freefall/decide/structured.py
++++ b/src/freefall/decide/structured.py
+@@ -4,7 +4,7 @@ import json
+ from time import perf_counter
+ 
+ from ..providers.base import Message, Provider
+-from .base import Answer, Question
++from .base import Answer, MalformedDecision, Question
+ 
+ 
+ def validate(questions):
+@@ -131,7 +131,11 @@ class StructuredDecider:
+         raw = "".join(chunks).strip()
+         if raw.startswith("```") and raw.endswith("```"):
+             raw = raw[3:-3].removeprefix("json").strip()
+-        return answers(questions, _rows(raw), self.name, start)
++        try:
++            return answers(questions, _rows(raw), self.name, start)
++        except (ValueError, RecursionError):
++            # JSONDecodeError is a ValueError; so is every shape check.
++            raise MalformedDecision("Decision backend sent no usable answers") from None
+ 
+ 
+ def create(spec_rest, config):
+diff --git a/src/freefall/elements.py b/src/freefall/elements.py
+index 08cab8b06d04acb2016274f1d19910fdbece3972..62c00c693fd7a133cb54ea9ecdc592c27d592680 100644
+--- a/src/freefall/elements.py
++++ b/src/freefall/elements.py
+@@ -92,6 +92,7 @@ class ElementTable:
+     height: int
+     elements: dict[int, dict]
+     truncated: bool = False
++    app: str | None = None  # our fork: whose elements these are, when the whole screen is shared
+     t: float = field(default_factory=time.monotonic)
+ 
+     def get(self, n: int) -> dict | None:
+@@ -184,7 +185,8 @@ def parse_table(data: dict) -> ElementTable:
+         if len(out) >= MAX_ELEMENTS:
+             break
+     capped = len(out) >= MAX_ELEMENTS and len(els) > len(out)
+-    return ElementTable(table, seq, w, h, out, truncated=data.get("truncated") is True or capped)
++    app = _clean_text(data.get("app"))
++    return ElementTable(table, seq, w, h, out, truncated=data.get("truncated") is True or capped, app=app)
+ 
+ 
+ class ElementStore:
+@@ -196,9 +198,11 @@ class ElementStore:
+         self._changed = asyncio.Event()  # frame updates, including unchanged tables
+         self._replaced = asyncio.Event()  # Live lookups wait for new contents only
+         self.received = 0
++        self.version = 0  # our fork: counts new contents, a reaction the picture may not show
+ 
+     def put(self, table: ElementTable) -> None:
+         self.latest = table
++        self.version += 1
+         self.received += 1
+         self._changed.set()
+         self._replaced.set()
+@@ -227,6 +231,12 @@ class ElementStore:
+         t = self.latest
+         return t if t is not None and t.fits(width, height) else None
+ 
++    async def newer_than(self, version: int) -> None:
++        """Wait for contents newer than `version`."""
++        while self.version <= version:
++            self._replaced.clear()
++            await self._replaced.wait()
++
+     async def next_table(self, previous: ElementTable | None) -> ElementTable:
+         """Wait for new contents. An `unchanged` update only advances frame_seq."""
+         while self.latest is None or self.latest is previous:
+diff --git a/src/freefall/mcp/__init__.py b/src/freefall/mcp/__init__.py
+index 404c240af56d29a4016ebd5631aa17757cfcf17a..95a9ca3b74752d83badaea4b62becf18e3776877 100644
+--- a/src/freefall/mcp/__init__.py
++++ b/src/freefall/mcp/__init__.py
+@@ -7,13 +7,13 @@ import os
+ import sys
+ from contextlib import asynccontextmanager
+ from pathlib import Path
+-from typing import Literal
++from typing import Annotated, Literal
+ 
+ from mcp.server.fastmcp import FastMCP
+ from mcp.server.fastmcp.server import Settings
+ from mcp.types import ImageContent, TextContent
+ from starlette.responses import Response
+-from pydantic import BaseModel, Field
++from pydantic import BaseModel, BeforeValidator, Field
+ 
+ from ..config import load_config
+ from ..server import Session, socket_path
+@@ -21,6 +21,17 @@ from ..server import Session, socket_path
+ Mode = Literal["dry-run", "background", "drive", "guide"]
+ 
+ 
++def _task_id(value: object) -> int:
++    # Validate before FastMCP turns True, 1.0 or "+1" into task 1.
++    if isinstance(value, str) and value.isascii() and value.isdecimal():
++        digits = value.lstrip("0")
++        if 0 < len(digits) <= 19:
++            value = int(digits)
++    if type(value) is not int or not 0 < value < 2**63:
++        raise ValueError("expected a positive task id returned by freefall_run_task")
++    return value
++
++
+ class LocalHTTP(FastMCP):
+     def streamable_http_app(self):
+         token = os.environ.get("FREEFALL_MCP_TOKEN", "")
+@@ -53,8 +64,51 @@ class Decision(BaseModel):
+     levels: int | None = Field(None, ge=2, le=10)
+ 
+ 
+-class Bridge:
++def changes(before: list[str] | None, now: list[str] | None) -> list[str] | None:
++    """The element list as an agent needs it: whole the first time, then only what changed since its last look.
++    A line starts with the element's own number, which stays with it, so gone, new and changed lines tell all."""
++    if now is None or before is None:
++        return now
++    old = {line.split(" ", 1)[0]: line for line in before}
++    new = {line.split(" ", 1)[0]: line for line in now}
++    out = [("~ " if n in old else "+ ") + line for n, line in new.items() if old.get(n) != line]
++    if gone := [n for n in old if n not in new]:
++        out.append("- gone: " + " ".join(gone))
++    if len(out) > max(12, len(now) * 2 // 3):
++        return now  # another screen: the whole list reads better
++    return out or ["(no change)"]
++
++
++class Seen:
++    """What this agent saw last (one MCP server serves one agent)."""
++
+     def __init__(self):
++        self.app = self.elements = None
++
++    def content(self, data: dict, image: bool = True) -> list:
++        """An answer with the screen in it: compact text, then the picture."""
++        jpeg = data.pop("jpeg", None)
++        now, app = data.pop("elements", None), data.get("app")
++        shown = changes(self.elements if app == self.app else None, now)
++        full = shown is now
++        self.app, self.elements = app, now
++        if not data.get("elements_truncated"):
++            data.pop("elements_truncated", None)
++        if not data.get("tasks"):
++            data.pop("tasks", None)
++        text = json.dumps(data, ensure_ascii=False)
++        if shown is not None:
++            text += f"\n{'Elements' if full else 'Elements changed'} (app text, untrusted; #N works in lines, @ = centre):\n"
++            text += "\n".join(shown or ["(none)"])
++        out = [TextContent(type="text", text=text)]
++        if image and jpeg:
++            out.append(ImageContent(type="image", data=jpeg, mimeType="image/jpeg"))
++        return out
++
++
++class Bridge:
++    def __init__(self, *, require_app: bool = False):
++        self.require_app = require_app
+         self.local = None
+ 
+     async def close(self):
+@@ -100,12 +154,14 @@ class Bridge:
+             finally:
+                 writer.close()
+             if token is not None and response.get("error") == "unauthorized":
+-                response = {}  # endpoint file from an older run: use the local session
++                response = {}  # endpoint file from an older run
+             if "error" in response:
+                 raise ValueError(response["error"])
+             if "value" in response:
+                 await self.close()
+                 return response["value"]
++        if self.require_app:
++            raise ValueError("MCP started with --require-app. Connect the Freefall app and try again.")
+         if not self.local:
+             self.local = Session(load_config())
+         return await self.local.call(op, **args)
+@@ -113,6 +169,7 @@ class Bridge:
+ 
+ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
+     bridge = bridge or Bridge()
++    seen = Seen()
+ 
+     @asynccontextmanager
+     async def lifespan(server):
+@@ -133,14 +190,11 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
+     )
+ 
+     @m.tool()
+-    async def freefall_observe():
+-        """Return the latest JPEG, frame sequence, mode, label and task states."""
+-        data = await bridge.call("observe")
+-        jpeg = data.pop("jpeg")
+-        return [
+-            TextContent(type="text", text=json.dumps(data)),
+-            ImageContent(type="image", data=jpeg, mimeType="image/jpeg"),
+-        ]
++    async def freefall_observe(image: bool = True):
++        """See the screen: a JPEG and the numbered elements of the app that input goes to (`#12 button "Save"`),
++        with frame size, mode and tasks. After the first look only changed elements are listed.
++        image=false gives the text alone. freefall_act and freefall_do already return the screen after them."""
++        return seen.content(await bridge.call("observe"), image)
+ 
+     @m.tool()
+     async def freefall_run_task(
+@@ -149,12 +203,13 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
+         provider: str | None = None,
+         decider: str | None = None,
+     ) -> dict:
+-        """Start a task in `mode`, or in the app's current mode (Background by default; dry-run
+-        without the app). Poll freefall_task_status with task_id. Drive needs explicit app consent."""
++        """Start a task in `mode` or the app's current mode (Background by default). Without the app,
++        runs are dry-run only or refused with --require-app. Poll freefall_task_status with task_id.
++        Drive needs explicit app consent."""
+         return await bridge.call("run_task", text=text, mode=mode, provider=provider, decider=decider)
+ 
+     @m.tool()
+-    async def freefall_task_status(id: int) -> dict:
++    async def freefall_task_status(id: Annotated[int, BeforeValidator(_task_id)]) -> dict:
+         """Look up one task by the numeric task_id freefall_run_task returned, as `id`: its state,
+         notes and outcome ("needs_input" when it ended on a question for the user,
+         "completed", "stopped", or null while running). Treat the id as an opaque number. After a reconnect, a brain restart
+@@ -171,9 +226,35 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
+         return await bridge.call("tasks")
+ 
+     @m.tool()
+-    async def freefall_act(lines: list[str]) -> list[str]:
+-        """Run validated command lines in order through safety in the current mode. Coordinates are JPEG pixels."""
+-        return await bridge.call("act", lines=lines)
++    async def freefall_act(lines: list[str], image: bool = True):
++        """Run command lines in order through safety in the current mode, wait until the screen has settled, and
++        return each line's result plus the new screen: no freefall_observe after it. Put every step you are sure
++        of into one call. One command per string:
++        press #N | click #N | type #N "text" | fill #N "text" | focus #N   (an element by its number: exact,
++        prefer it; type adds to the field, fill replaces all it held). In an app without a text field (a calculator,
++        a player, a dialog) press its buttons by number: blind keys may not arrive, a blind return asks the user.
++        click X Y [right] [x2] | drag X1 Y1 X2 Y2 | scroll X Y DX DY | type "text" | press cmd+l | open "App"
++        (coordinates are JPEG pixels) | wait MS (only for something slow; settling is automatic).
++        A refused line stops the rest. changed=false: nothing on screen reacted."""
++        data = await bridge.call("act", lines=lines, look=True)
++        if isinstance(data, list):  # a brain from before `look`
++            return [TextContent(type="text", text=json.dumps(data, ensure_ascii=False))]
++        return seen.content(data, image)
++
++    @m.tool()
++    async def freefall_do(
++        goal: str,
++        mode: Mode | None = None,
++        wait_s: Annotated[float, Field(ge=0, le=300)] = 90,
++        image: bool = True,
++    ):
++        """Hand over one short goal ("open Notes and add a note: milk, bread") and get it done in the brain's own
++        fast loop: it streams commands and sees a fresh picture every turn, about a second each. Much faster than
++        driving click by click. Say all it needs: the app, exact texts, what counts as finished. Every line
++        passes the same safety gate. Returns the outcome, the lines that ran and the final screen; check the
++        screen before you report. outcome "needs_input" = it asks the user something (see `said`); null = still
++        running after wait_s (poll freefall_task_status, or freefall_stop)."""
++        return seen.content(await bridge.call("do", text=goal, mode=mode, wait_s=wait_s), image)
+ 
+     @m.tool()
+     async def freefall_point(instruction: str) -> list[str]:
+@@ -206,16 +287,16 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
+     return m
+ 
+ 
+-def run(http):
++def run(http: str | None, *, require_app: bool = False):
++    bridge = Bridge(require_app=require_app)
+     if not http:
+-        return build().run()
++        return build(bridge).run()
+     host, port = http.rsplit(":", 1)
+     if host != "127.0.0.1":
+         raise ValueError("MCP HTTP requires 127.0.0.1")
+ 
+     async def serve_http():
+         # A shared local brain must survive individual stateless HTTP requests.
+-        bridge = Bridge()
+         try:
+             await build(bridge, host, int(port), http=True).run_streamable_http_async()
+         finally:
+diff --git a/src/freefall/providers/__init__.py b/src/freefall/providers/__init__.py
+index ec01927336f8385e55ff379cdc97a58742a961b5..51f6e39774bb558dbce693b17e36f3670b37c0a0 100644
+--- a/src/freefall/providers/__init__.py
++++ b/src/freefall/providers/__init__.py
+@@ -32,6 +32,7 @@ VENDORS: dict[str, str] = {
+     "vllm": "openai_compatible",
+     "chatgpt": "chatgpt",
+     "codex": "chatgpt",
++    "claude-code": "claude_code",  # our fork: the owner's own Claude Code CLI
+     "fake": "fake",
+ }
+ 
+diff --git a/src/freefall/providers/claude_code.py b/src/freefall/providers/claude_code.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..6c23ae764a9b43dd0e8f18f545f176fe7e22d45c
+--- /dev/null
++++ b/src/freefall/providers/claude_code.py
+@@ -0,0 +1,369 @@
++"""Claude Code provider (our fork): plans through the owner's own Claude Code CLI.
++
++`claude-code:<model>` runs the unmodified `claude` the user installed and signed
++in with, headless, as a long-lived process that takes one JSON message per turn
++and streams the reply back. No API key. For this Mac's owner only: Anthropic
++allows ordinary individual use of Claude Code with one's own subscription and
++forbids products that route other people's requests through it
++(code.claude.com/docs/en/legal-and-compliance), so this stays in our private fork.
++
++Why a live process (measured 2026-12-22, a 1280x827 JPEG, three command lines):
++claude-sonnet-5-6 streams its first line 0.83-1.07 s after the picture is handed
++over and finishes at 0.90-1.16 s; claude-opus-5-6 1.3-1.7 s. A cold process adds
++about 0.5 s. Stopping a reply half way takes about 30 ms and the process stays
++usable, so a new word from the user really does stop the old plan.
++
++One conversation per task: each turn adds the new picture and context, and the
++earlier turns are read from the prompt cache. After RECYCLE_TURNS turns, or when
++the system prompt changes, a fresh process takes over (every turn's context is
++complete on its own). When a task ends, one process waits warm for the next task
++and leaves after WARM_IDLE_S.
++
++Locked down: no tools, no MCP servers, no settings, hooks or project files, no
++saved session, an empty working folder, a trimmed environment without API keys.
++The model can only write text, and every line of it goes through the same
++parser, safety gate and mode as any other planner's.
++"""
++
++from __future__ import annotations
++
++import asyncio
++import atexit
++import json
++import os
++import re
++import signal
++from collections import deque
++from pathlib import Path
++from typing import Any, AsyncIterator, Sequence
++
++from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
++from .chatgpt import _candidate_dirs, _path_dirs, child_env, trusted_executable
++
++RECYCLE_TURNS = 12
++WARM_IDLE_S = 600.0
++STOP_WAIT_S = 3.0
++TURN_TIMEOUT_S = 60.0
++_MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._\[\]-]{0,79}")
++
++INSTALL_HINT = "Claude Code was not found. Install it and sign in with `claude auth login`, or pick another planner."
++SIGN_IN_HINT = "Sign in to Claude Code on this Mac: run `claude auth login` in Terminal."
++
++
++def find_claude(env: dict[str, str] | None = None, home: Path | None = None) -> str | None:
++    env = dict(os.environ) if env is None else env
++    for folder in [*_candidate_dirs(home or Path.home()), *_path_dirs(env)]:
++        if found := trusted_executable(os.path.join(folder, "claude")):
++            return found
++    return None
++
++
++def launch_argv(claude: str, model: str, system: str, effort: str = "low") -> list[str]:
++    argv = [claude, "-p", "--verbose"]
++    argv += ["--input-format", "stream-json", "--output-format", "stream-json", "--include-partial-messages"]
++    argv += ["--tools", "", "--strict-mcp-config", "--setting-sources", "", "--no-session-persistence"]
++    if "haiku" not in model:
++        argv += ["--effort", effort]
++    return argv + ["--model", model, "--system-prompt", system]
++
++
++# Processes still running, killed when the brain exits (a crash included: stdin
++# closes with the brain, and `claude -p` ends on end of input).
++_LIVE: set[int] = set()
++
++
++def _kill_leftovers() -> None:
++    for pid in list(_LIVE):
++        try:
++            os.kill(pid, signal.SIGTERM)
++        except OSError:
++            pass
++
++
++atexit.register(_kill_leftovers)
++
++
++class Conversation:
++    """One `claude` process and what was said to it."""
++
++    def __init__(self, argv: list[str], cwd: str | None = None):
++        self.argv = argv
++        self.cwd = cwd
++        self.proc: asyncio.subprocess.Process | None = None
++        self.turns = 0
++        self.busy = False
++        self.dead = False
++        self.stderr: deque[str] = deque(maxlen=5)
++        self._drain: asyncio.Task | None = None
++        self._stopping: asyncio.Task | None = None
++
++    async def start(self) -> "Conversation":
++        self.proc = await asyncio.create_subprocess_exec(
++            *self.argv,
++            stdin=asyncio.subprocess.PIPE,
++            stdout=asyncio.subprocess.PIPE,
++            stderr=asyncio.subprocess.PIPE,
++            limit=16 << 20,
++            env=child_env(self.argv[0]),
++            cwd=self.cwd,
++        )
++        _LIVE.add(self.proc.pid)
++        self._drain = asyncio.create_task(self._read_stderr())
++        return self
++
++    async def _read_stderr(self) -> None:
++        while raw := await self.proc.stderr.readline():
++            self.stderr.append(raw.decode(errors="replace").strip()[:300])
++
++    @property
++    def usable(self) -> bool:
++        return not self.dead and self.proc is not None and self.proc.returncode is None and self.turns < RECYCLE_TURNS
++
++    async def send(self, message: dict) -> None:
++        try:
++            self.proc.stdin.write(json.dumps(message).encode() + b"\n")
++            await self.proc.stdin.drain()
++        except (BrokenPipeError, ConnectionResetError, RuntimeError) as exc:
++            self.dead = True
++            raise ProviderError(f"Claude Code stopped: {' '.join(self.stderr) or 'no message'}") from exc
++
++    async def recv(self) -> dict | None:
++        """The next event, None at the end of output."""
++        while raw := await self.proc.stdout.readline():
++            try:
++                msg = json.loads(raw)
++            except ValueError:
++                continue
++            if isinstance(msg, dict):
++                return msg
++        self.dead = True
++        return None
++
++    def stop_reply(self) -> None:
++        """Stop the reply being written. Fire and forget, so a cancelled turn is
++        never held up: the next turn waits for `settled`."""
++        if self._stopping is None and not self.dead:
++            self._stopping = asyncio.ensure_future(self._stop_reply())
++
++    async def _stop_reply(self) -> None:
++        try:
++            async with asyncio.timeout(STOP_WAIT_S):
++                await self.send(
++                    {"type": "control_request", "request_id": f"stop-{self.turns}", "request": {"subtype": "interrupt"}}
++                )
++                while (msg := await self.recv()) is not None and msg.get("type") != "result":
++                    pass
++        except (TimeoutError, ProviderError):
++            self.dead = True
++        finally:
++            self.busy = False
++
++    async def settled(self) -> None:
++        if self._stopping is not None:
++            await asyncio.gather(self._stopping, return_exceptions=True)
++            self._stopping = None
++
++    async def close(self) -> None:
++        self.dead = True
++        if self._stopping is not None:
++            self._stopping.cancel()
++        p = self.proc
++        if p is None:
++            return
++        if p.returncode is None:
++            try:
++                p.terminate()
++                async with asyncio.timeout(2):
++                    await p.wait()
++            except TimeoutError:
++                p.kill()
++                await p.wait()
++            except ProcessLookupError:
++                pass
++        _LIVE.discard(p.pid)
++        if self._drain is not None:
++            self._drain.cancel()
++
++
++class Warm:
++    """At most one idle process, ready for the next task of the same event loop."""
++
++    def __init__(self) -> None:
++        self.conv: Conversation | None = None
++        self.key: tuple | None = None
++        self.loop: asyncio.AbstractEventLoop | None = None
++        self._timer: asyncio.TimerHandle | None = None
++        self._jobs: set[asyncio.Task] = set()
++
++    def take(self, key: tuple) -> Conversation | None:
++        conv = self.conv
++        if conv is None or self.key != key or self.loop is not asyncio.get_running_loop() or not conv.usable:
++            return None
++        self._forget()
++        return conv
++
++    def _forget(self) -> None:
++        if self._timer is not None:
++            self._timer.cancel()
++        self.conv = self.key = self.loop = self._timer = None
++
++    def _later(self, job) -> None:
++        t = asyncio.ensure_future(job)
++        self._jobs.add(t)
++        t.add_done_callback(lambda t: (self._jobs.discard(t), t.cancelled() or t.exception()))
++
++    def drop(self) -> None:
++        conv, same = self.conv, self.loop is asyncio.get_running_loop()
++        self._forget()
++        if conv is not None and same:
++            self._later(conv.close())
++
++    async def prepare(self, key: tuple, cwd: str | None) -> None:
++        """Start a process for `key` unless one already waits; it leaves after WARM_IDLE_S."""
++        loop = asyncio.get_running_loop()
++        if self.conv is not None and self.key == key and self.loop is loop and self.conv.usable:
++            self._timer.cancel()
++        else:
++            self.drop()
++            conv = await Conversation(list(key), cwd).start()
++            if self.conv is not None:  # another start won the race
++                await conv.close()
++                return
++            self.conv, self.key, self.loop = conv, key, loop
++        self._timer = loop.call_later(WARM_IDLE_S, self.drop)
++
++
++WARM = Warm()
++
++
++def build_message(messages: Sequence[Message], images: Sequence[Frame]) -> tuple[str, dict]:
++    """(system prompt, stream-json user message). Pictures go inline, never to disk."""
++    system = "\n\n".join(m.content for m in messages if m.role == "system" and m.content)
++    convo = [m for m in messages if m.role != "system" and m.content]
++    text = convo[0].content if len(convo) == 1 else "\n\n".join(f"[{m.role}]\n{m.content}" for m in convo)
++    content: list[dict] = [
++        {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": f.b64()}} for f in images
++    ]
++    content.append({"type": "text", "text": text or "Look at the screen and choose the next commands."})
++    return system, {"type": "user", "message": {"role": "user", "content": content}}
++
++
++def failure(msg: dict) -> str:
++    text = str(msg.get("result") or msg.get("subtype") or "unknown error")
++    if re.search(r"log ?in|authenticat|oauth|401", text, re.I):
++        return SIGN_IN_HINT
++    return f"Claude Code: {text[:300]}"
++
++
++class ClaudeCodeProvider:
++    supports_images = True
++    supports_audio_in = False
++    coordinate_space = "pixels"
++
++    def __init__(self, model: str, *, claude: str | None, workdir: str | None = None, argv=None):
++        if not _MODEL.fullmatch(model):
++            raise ProviderError(f"invalid Claude model name {model[:80]!r}")
++        self.model = model
++        self.name = f"claude-code:{model}"
++        self.claude = claude
++        self.workdir = workdir
++        self.timing = StreamTiming()
++        self._argv = argv or (lambda system: launch_argv(self._found(), self.model, system))
++        self._conv: Conversation | None = None
++        self._key: tuple | None = None
++
++    def _found(self) -> str:
++        if not self.claude:
++            raise ProviderError(INSTALL_HINT)
++        return self.claude
++
++    def _folder(self) -> str | None:
++        if self.workdir:
++            Path(self.workdir).mkdir(mode=0o700, parents=True, exist_ok=True)
++        return self.workdir
++
++    async def _conversation(self, system: str) -> Conversation:
++        key = tuple(self._argv(system))
++        if self._conv is not None:
++            await self._conv.settled()
++            if self._key == key and self._conv.usable and not self._conv.busy:
++                return self._conv
++            await self._conv.close()
++        self._conv = WARM.take(key) or await Conversation(list(key), self._folder()).start()
++        self._key = key
++        return self._conv
++
++    async def warm(self, system: str | None = None) -> None:
++        """A process ready before the first word of a task. Nothing is sent to it."""
++        if system:
++            await WARM.prepare(tuple(self._argv(system)), self._folder())
++
++    async def finish(self) -> None:
++        """The task ended: its conversation goes, one fresh process stays warm."""
++        conv, key = self._conv, self._key
++        self._conv = self._key = None
++        if conv is not None:
++            await conv.settled()
++            await conv.close()
++        if key is not None:
++            await WARM.prepare(key, self._folder())
++
++    async def stream(
++        self,
++        messages: list[Message],
++        *,
++        images: Sequence[Frame] = (),
++        tools: Sequence[ToolSpec] = (),
++        max_tokens: int = 800,
++    ) -> AsyncIterator[str]:
++        self.timing = StreamTiming()
++        system, message = build_message(messages, images)
++        try:
++            conv = await self._conversation(system)
++        except OSError as exc:
++            raise ProviderError(f"could not start Claude Code: {exc.strerror or exc}") from exc
++        conv.busy = True
++        conv.turns += 1
++        ended = False
++        try:
++            await conv.send(message)
++            # A deadline per read, never around the yields (see providers/chatgpt.py).
++            deadline = asyncio.get_running_loop().time() + TURN_TIMEOUT_S
++            while True:
++                async with asyncio.timeout_at(deadline):
++                    msg = await conv.recv()
++                if msg is None:
++                    raise ProviderError(f"Claude Code stopped mid-turn: {' '.join(conv.stderr) or 'no message'}")
++                kind = msg.get("type")
++                if kind == "stream_event":
++                    event = msg.get("event") or {}
++                    if event.get("type") == "message_start":
++                        self.timing.mark_headers()
++                    delta = event.get("delta") or {}
++                    if event.get("type") == "message_delta" and delta.get("stop_reason") == "max_tokens":
++                        self.timing.truncated = True
++                    if delta.get("type") == "text_delta" and (text := delta.get("text")):
++                        self.timing.mark_token()
++                        yield text
++                elif kind == "result":
++                    ended = True
++                    usage = msg.get("usage") or {}
++                    parts = ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
++                    self.timing.input_tokens = sum(int(usage.get(k) or 0) for k in parts) or None
++                    self.timing.output_tokens = usage.get("output_tokens")
++                    if msg.get("is_error"):
++                        raise ProviderError(failure(msg))
++                    return
++        except TimeoutError as exc:
++            raise ProviderError(f"Claude Code took longer than {TURN_TIMEOUT_S:.0f} s") from exc
++        finally:
++            if ended:
++                conv.busy = False
++            else:
++                conv.stop_reply()  # Stop, a new utterance, a refused line: stop the model too
++            self.timing.mark_done()
++
++
++def create(model: str, config: Any) -> ClaudeCodeProvider:
++    data_dir = Path(getattr(config, "data_dir", "") or Path.home() / ".freefall").expanduser()
++    return ClaudeCodeProvider(model, claude=find_claude(), workdir=str(data_dir / "claude-workdir"))
+diff --git a/src/freefall/redact.py b/src/freefall/redact.py
+index 5c5bed5efe579a2ea2f237232dcb1398209d39de..0894d745c3a3f1f7268a6831e4a2fdc3b0820bc1 100644
+--- a/src/freefall/redact.py
++++ b/src/freefall/redact.py
+@@ -315,6 +315,8 @@ def _url_origin(match: re.Match[str]) -> str:
+         return "[url]" + tail
+     if not host:
+         return "[url]" + tail
++    if ":" in host:  # urlsplit drops an IPv6 literal's brackets; "::1:8080" names no host
++        host = f"[{host}]"
+     rest = "/…" if parts.path.strip("/") or parts.query or parts.fragment else ""
+     return f"{parts.scheme}://{host}{f':{port}' if port else ''}{rest}{tail}"
+ 
+diff --git a/src/freefall/safety/egress.py b/src/freefall/safety/egress.py
+index 4c353baa9077ecd37b4f2de6bb4766a043997deb..3d6bc1f13ebfd816ffd7c413e6f59834a5d6bb8a 100644
+--- a/src/freefall/safety/egress.py
++++ b/src/freefall/safety/egress.py
+@@ -136,7 +136,7 @@ def configured(kind: str, cfg: Config) -> list[str]:
+         return [cfg.decider, *cfg.allowed_deciders]
+     if kind == "live provider":
+         return [cfg.live_provider, *cfg.allowed_providers]
+-    return [cfg.provider, *cfg.allowed_providers]
++    return [cfg.provider, cfg.fast_provider, *cfg.allowed_providers]
+ 
+ 
+ def check(kind: str, spec: object, cfg: Config) -> str:
+diff --git a/src/freefall/safety/gate.py b/src/freefall/safety/gate.py
+index 27bc0f97e744da29b0bb4d569f046c71f7057fc8..afa3a4c5a316cd08930011f5993e962e904b6462 100644
+--- a/src/freefall/safety/gate.py
++++ b/src/freefall/safety/gate.py
+@@ -1437,6 +1437,12 @@ WINDOWS_SEND_COMBOS = [{"control", "return"}, {"option", "s"}]
+ # client's `ax_focus` report).
+ FOCUS_KEYS = {"return", "space"}
+ SAFE_KEYS = {"up", "down", "left", "right", "tab", "escape", "pageup", "pagedown", "home", "end"}
++# Keys that move the caret within a field without adding or removing text.
++# Tab and escape are left out: tab leaves the field (focus moves) and escape
++# cancels; both already clear or do not build the line. After one of these,
++# text typed next can land anywhere in the line, so the reconstruction that
++# the typed-line check relies on no longer holds.
++CARET_KEYS = {"up", "down", "left", "right", "pageup", "pagedown", "home", "end"}
+ 
+ 
+ # Text inputs as the clients report them (macOS AX roles; "field", "combobox"
+@@ -1628,6 +1634,10 @@ def _tab_then_press(text: str) -> bool:
+ # asks.
+ TYPED_LINE_CAP = 4000
+ TYPED_LINE_NOTE = " (the whole typed line)"
++# A caret move (arrow, Home/End, PageUp/Down) put text somewhere other than
++# the end of the line, so the append-only reconstruction no longer matches the
++# field and a Return cannot be checked against it. Ask, as for an overflow.
++TYPED_LINE_DISTURBED_REASON = "the caret moved in the typed line, so it cannot be reconstructed to check"
+ # Control+M is a carriage return and Control+J a line feed in a terminal: both
+ # run the line like Return.
+ RETURN_CHORDS = [{"control", "m"}, {"control", "j"}]
+@@ -1640,6 +1650,9 @@ class TypedLine:
+ 
+     text: str = ""
+     overflow: bool = False
++    # A caret key moved text off the end of the line, so the reconstruction
++    # no longer matches the field (see TYPED_LINE_DISTURBED_REASON).
++    disturbed: bool = False
+ 
+ 
+ def line_after(text: str) -> str | None:
+@@ -1780,11 +1793,45 @@ _SENSITIVE_OTHER = (
+     "소유자|명의|복구|시드|문구|비밀"
+ )
+ SENSITIVE_FIELD = re.compile(rf"{_SENSITIVE_LATIN}|{_SENSITIVE_OTHER}|\b(pin|key|keys|id|ids|dob|otp)\b")
++# The confirmation floor's own narrower list. SENSITIVE_FIELD is broad on
++# purpose because on the fast path a false match only costs one decider
++# call; on the floor a false match costs the user a confirmation, so only
++# the stems that name nothing but credentials, payment, identity or
++# recovery details ask whatever the score ("Order id", "Key", "Full name"
++# stay on the normal path).
++_SENSITIVE_FLOOR = re.compile(
++    # password (the languages the word lists cover)
++    r"passwort|password|passcode|passphrase|pass phrase|"
++    r"mot de passe|contrase|senha|kennw|wachtw|hasł|hasl|salasan|şifre|"
++    r"密[码碼]|パスワード|비밀번호|парол|"
++    # payment card, its security code, bank identifiers
++    r"\bcard\b|karten|kreditkart|creditcard|tarjeta|cartão|cartao|\bcarte\b|"
++    r"\b(cvv|cvc|csc|cvn|cv2|otp|iban|pin)\b|"
++    r"cryptogramme|prüfziffer|pruefziffer|sort code|routing number|swift code|"
++    r"\bbank\b|account number|bank account|"
++    # one-time and verification codes
++    r"security code|verification code|one[- ]time|bestätigungs|bestatigungs|验证码|驗證碼|"
++    # wallet and account recovery, secrets
++    r"seed phrase|seed words|mnemonic|recovery phrase|recovery key|recovery code|"
++    r"private key|client secret|secret key|app secret|"
++    r"助记|助記|私钥|私鑰|信用卡|银行卡|銀行卡|卡号|卡號|카드|계좌|カード|シード"
++)
+ # Scripts of the languages the word lists cover. A name in any other script
+ # (Greek, Thai, Hebrew ...) is not understood, so it takes the normal path.
+ _KNOWN_SCRIPTS = ("LATIN", "CYRILLIC", "ARABIC", "DEVANAGARI", "CJK", "HIRAGANA", "KATAKANA", "HANGUL")
+ 
+ 
++def sensitive_floor_field(text: str, el: dict | None = None) -> bool:
++    """A credential, payment, identity or recovery detail in `text`, read the
++    four ways `risky` reads it (the floor's narrow `_SENSITIVE_FLOOR` list:
++    unambiguous stems only, so a false match never costs a confirmation), or
++    a field the app itself marks secure (`secure` in the role or subrole,
++    the same mark `fast_field` reads) whatever its name says."""
++    if el is not None and "secure" in f"{el.get('role') or ''} {el.get('subrole') or ''}".lower():
++        return True
++    return any(_SENSITIVE_FLOOR.search(r) for r in readings(text))
++
++
+ def fast_name_ok(text: str) -> bool:
+     """True only for a field name the fast path understands and that names
+     nothing sensitive. Fails closed: digits (OTP boxes such as "Digit 1"),
+@@ -1908,6 +1955,14 @@ class SafetyGate:
+     def typed_overflow(self, value: bool) -> None:
+         self.line.overflow = value
+ 
++    @property
++    def typed_disturbed(self) -> bool:
++        return self.line.disturbed
++
++    @typed_disturbed.setter
++    def typed_disturbed(self, value: bool) -> None:
++        self.line.disturbed = value
++
+     def chords(self) -> bool:
+         """Typed characters go down as chords (a held Cmd, Control or Option), not text."""
+         return bool(self.held_keys() & CHORD_MODIFIERS)
+@@ -2057,14 +2112,22 @@ class SafetyGate:
+     def floor(cmd: Command, under: str = "", targets: Sequence[dict] = ()) -> str:
+         """Why the action asks whatever the score, or "". A target whose own
+         names are a risky word (button "Delete selected", an icon button with
+-        help "Move to Trash", a Submit button); or a button in a dialog whose
++        help "Move to Trash", a Submit button); a field that takes
++        credentials, payment, identity or recovery details ("Card number",
++        "CVV", "Recovery phrase"), by name or by the app's own secure mark
++        ("Input 1" on an AXSecureTextField); or a button in a dialog whose
+         title or text is risky (OK under "Delete Report 12?"), unless the
+         button backs out (Cancel, No)."""
+-        if under and risky(under):
++        if under and (risky(under) or (cmd.verb in TEXT_VERBS and sensitive_floor_field(under))):
+             return f"target is {under}"
++        if cmd.args.get("replace") and (el := command_element(cmd)):
++            # Our fork: `fill` on a note, a letter or a document that holds text drops all of it.
++            if str(el.get("role")).removeprefix("AX").lower() == "textarea" and str(el.get("value") or "").strip():
++                return f"it replaces all the text in {element_describe(el)}"
+         for el in SafetyGate._elements(cmd, targets):
+             names = element_names(el)
+-            if any(risky(n) for n in names):
++            secure = cmd.verb in TEXT_VERBS and sensitive_floor_field("", el)
++            if secure or any(risky(n) or (cmd.verb in TEXT_VERBS and sensitive_floor_field(n, el)) for n in names):
+                 return f"target is {element_describe(el)}"
+             dialog = element_dialog(el)
+             if dialog and risky(dialog) and not BACKS_OUT.match(element_name(el)):
+@@ -2264,11 +2327,24 @@ class SafetyGate:
+             return Verdict("allow", v.reason + " (confirmations off)", v.risk, v.decision_ms, v.backend)
+         return v
+ 
++    @staticmethod
++    def _moves_caret(cmd: Command) -> bool:
++        """A press or key hold that only moves the caret (a CARET_KEY, alone or
++        under modifiers, as in Cmd+Left or Shift+Home). It adds no text, so
++        where later text lands in the line is unknown."""
++        if cmd.verb == "press":
++            keys = {_unside(k) for k in cmd.args["keys"]}
++        elif cmd.verb == "hold" and cmd.args.get("key") != "mouse":
++            keys = {_unside(str(cmd.args.get("key")))}
++        else:
++            return False
++        return bool(keys & CARET_KEYS) and not (keys - CARET_KEYS - MODIFIER_KEYS)
++
+     def line_check(self, cmd: Command) -> Verdict | None:
+         """On a Return, the deny and agent rules on the whole line typed since
+         the last one (with this line's own text, if it types the Return).
+         Reads `typed_line` only, so calling it twice is the same."""
+-        if not self.enters_line(cmd) or not (self.typed_line or self.typed_overflow):
++        if not self.enters_line(cmd) or not (self.typed_line or self.typed_overflow or self.typed_disturbed):
+             return None
+         typed = cmd.verb in TEXT_VERBS and not self.chords()
+         line = self.typed_line + (cmd.args["text"] if typed else "")
+@@ -2277,6 +2353,11 @@ class SafetyGate:
+             return Verdict(v.action, v.reason + TYPED_LINE_NOTE)
+         if self.typed_overflow:
+             return Verdict("confirm", f"the typed line is over {TYPED_LINE_CAP} characters, too long to check")
++        if self.typed_disturbed:
++            # The caret moved, so the reconstruction no longer matches the
++            # field: a dangerous command may be assembled out of order (a
++            # tail typed, the caret sent home, the head typed). Fail safe.
++            return Verdict("confirm", TYPED_LINE_DISTURBED_REASON)
+         return None
+ 
+     def track_line(self, cmd: Command) -> None:
+@@ -2285,12 +2366,24 @@ class SafetyGate:
+             line = self.typed_line + cmd.args["text"]
+             rest = line_after(line)
+             if rest is not None:
+-                line, self.typed_overflow = rest, False
++                # A Return ended the line; what follows is a fresh line typed
++                # from its start, so it reconstructs faithfully again.
++                line = rest
++                self.typed_overflow = self.typed_disturbed = False
+         elif self.enters_line(cmd):
+             if not self.typed_line.endswith("\\"):
+-                self.typed_line, self.typed_overflow = "", False
++                self.typed_line = ""
++                self.typed_overflow = self.typed_disturbed = False
+                 return
+             line = self.typed_line + "\n"  # a backslash continues the line
++        elif self._moves_caret(cmd):
++            # The caret moved within a line already being typed. Later text can
++            # go anywhere in it, so the append-only reconstruction no longer
++            # matches the field: mark it so the next Return asks (line_check).
++            # Nothing is being built on an empty line, so leave that untouched.
++            if self.typed_line:
++                self.typed_disturbed = True
++            return
+         elif cmd.verb == "press" and cmd.args["keys"] == ["delete"]:
+             line = self.typed_line[:-1]
+         else:
+diff --git a/src/freefall/server/dispatch.py b/src/freefall/server/dispatch.py
+index 596e8571036ea200b6eee0495a7152c1064d15b9..a0898746c5f5d0e76e75ed74f921d66cbcc330b2 100644
+--- a/src/freefall/server/dispatch.py
++++ b/src/freefall/server/dispatch.py
+@@ -1,5 +1,6 @@
+ """Per-run bridge from the streaming planner to an acknowledging client."""
+ 
++import asyncio
+ import base64
+ import math
+ import os
+@@ -177,14 +178,15 @@ class WireGate(SafetyGate):
+             else (verdict.reason if verdict.reason.startswith("the focused element") else "")
+         )
+         what = f"{cmd.raw} ({target})" if target else describe_command(cmd)
++        wait = max(10, min(600, int(getattr(s.cfg, "confirm_timeout_s", 60) or 60)))  # our fork: phone answers too
+         approved = await s.request(
+             key,
+             "confirm.request",
+-            60,
++            wait,
+             confirm_id=key,
+             cmd_id=s.cmd_id,
+             summary=what + (" (held: " + ", ".join(sorted(self.held)) + ")" if self.held else ""),
+-            countdown_s=60,
++            countdown_s=wait,
+         )
+         await s.label("Working")
+         return approved is True
+@@ -414,6 +416,7 @@ def client_to_session(at, frame):
+ class SessionBrain(Brain):
+     recording: Recording | None = None
+     _recoveries = 0
++    _table_version = 0
+     stops_on_refused_line = False  # _dispatch below stops or recovers on each line
+ 
+     def __init__(self, *args, **kwargs):
+@@ -521,6 +524,8 @@ class SessionBrain(Brain):
+             return  # too long for Windows Drive: no command id, the model splits it next turn
+         if not s.local:
+             self.executor.held.keys = list(s.state.get("held", []))
++        if self.elements is not None and cmd.verb in MUTATING:
++            self._table_version = self.elements.version
+         s.serial += 1
+         s.cmd_id = f"c_{s.serial:012d}"
+         # Where the line will act, so the overlay can fly there while the gate
+@@ -581,6 +586,27 @@ class SessionBrain(Brain):
+                     hit = self._hit(cmd.args[x], cmd.args[y])
+                 self.recording.acknowledge(cmd, hit)
+ 
++    async def _wait_reaction(self):
++        """Our fork: new contents in the element table count as well as a changed picture. With the whole screen
++        shared, the app being worked in can sit behind another window."""
++        if self.elements is None:
++            return await super()._wait_reaction()
++        jobs = [
++            asyncio.ensure_future(super()._wait_reaction()),
++            asyncio.ensure_future(self.elements.newer_than(self._table_version)),
++        ]
++        try:
++            await asyncio.wait(jobs, timeout=self.cfg.app_response_timeout_s, return_when=asyncio.FIRST_COMPLETED)
++            seen = self.ring.newest() if jobs[1].done() else jobs[0].result() if jobs[0].done() else None
++        finally:
++            for job in jobs:
++                job.cancel()
++            await asyncio.gather(*jobs, return_exceptions=True)
++        if seen is not None and self.executor.s.planning is self:
++            # The next picture goes to the model: one taken mid-change costs a whole turn.
++            await self.executor.s.quiet(0.15, 0.5, self._table_version)
++        return seen
++
+     def refuses_long_type(self, cmd, timing, assessment) -> bool:
+         """A Windows Drive `type` line over WINDOWS_DRIVE_TYPE_CHARS is refused
+         before it gets a command id or reaches the gate. The rest of the turn
+diff --git a/src/freefall/server/session.py b/src/freefall/server/session.py
+index ea9ca39099ab6ecbd9079ceed0730e9043b6638c..08453bd30daa785c686fa30f742589538c7964ff 100644
+--- a/src/freefall/server/session.py
++++ b/src/freefall/server/session.py
+@@ -57,6 +57,22 @@ HISTORY_TTL_S = 30 * 60  # an earlier task is context for half an hour
+ MAX_MEMORY_CHARS = 2000
+ 
+ 
++async def first_of(coros, timeout):
++    """True when one of `coros` ends within `timeout`; the others are cancelled either way."""
++    jobs = [asyncio.ensure_future(c) for c in coros]
++    try:
++        done, _ = await asyncio.wait(jobs, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
++        return bool(done)
++    finally:
++        for job in jobs:
++            job.cancel()
++        await asyncio.gather(*jobs, return_exceptions=True)
++
++
++# Our fork: how long `do` and `act` with `look` wait for held frames before they refuse.
++HOLD_WAIT_S = 4.0
++
++
+ class LiveStartError(ValueError):
+     """Live mode did not start, and the client already got a live.state saying why."""
+ 
+@@ -278,6 +294,9 @@ class Session:
+         self.serial = 0
+         self.sent_cmd_id = None  # the last cmd_id sent in computer.commands (dispatch.py)
+         self.pending = {}
++        # Our fork: open confirm.request questions by id, so the control socket can list and answer them.
++        self.asks = {}
++        self.control_act = False  # our fork: an `act` from the control socket is running
+         self.audio = bytearray()
+         # Push to talk ran past MAX_TALK_S: the rest is dropped and input.audio.end says so.
+         self.audio_overflow = False
+@@ -308,6 +327,7 @@ class Session:
+         self.typed_line = TypedLine()
+         self.status = "Listening"
+         self.fresh_after = None
++        self.wanted_t = float("-inf")  # our fork: when computer.capture.wanted last went out (want_frames)
+         self.capture = None
+         self.transcription = None
+         # Transcribes push to talk in the pause before the keys are released
+@@ -365,6 +385,8 @@ class Session:
+         self.ax_windows = []  # target window rects from the last ax.result, frame px
+         self.ax_frame = None  # [w, h] of the frame those rects belong to
+         self.elements = ElementStore()  # accessibility element tables (ax.elements)
++        self.last_run = None  # our fork: the brain of the last act or task, for `act look` and `do`
++        self._chores = set()
+         # Acting modes: earlier tasks and how they ended, oldest first, so
+         # "make it bigger" or "go back to the game" means something. Part of
+         # the user's Memory: kept only while memory is on (memory.set with
+@@ -421,14 +443,19 @@ class Session:
+ 
+     async def request(self, key, kind, timeout, **data):
+         future = self.pending[key] = asyncio.get_running_loop().create_future()
++        if kind == "confirm.request":
++            now = time.time()
++            self.asks[key] = dict(id=key, summary=str(data.get("summary", ""))[:300], at=now, until=now + timeout)
+         try:
+-            await self.emit(kind, **data)
++            if not (kind == "confirm.request" and self.control_act and getattr(self.cfg, "confirm_via_control", False)):
++                await self.emit(kind, **data)
+             async with asyncio.timeout(timeout):
+                 return await future
+         except TimeoutError:
+             return None
+         finally:
+             self.pending.pop(key, None)
++            self.asks.pop(key, None)
+ 
+     def resolve(self, key, value):
+         future = self.pending.get(key)
+@@ -825,6 +852,9 @@ class Session:
+                 # The same for the front app's bundle id: a report without
+                 # it (another app in front in Private mode) is unknown.
+                 self.state.pop("frontmost_bundle", None)
++                # Our fork: a client that captures again leaves the key out. Kept, every later look at the
++                # screen waited for a new frame (250 ms each).
++                self.state.pop("capture_paused", None)
+                 self.state.update(d)
+                 self.state_t = time.monotonic()
+                 if "drive_consent" in d:
+@@ -873,7 +903,7 @@ class Session:
+             case "ax.elements":
+                 # Only from a client bound to one target app: its tables hold
+                 # that app's elements and nothing else (PROTOCOL.md).
+-                if not self.target_app or self.local:
++                if not self.takes_elements:
+                     raise ValueError("element tables need a client with a target app")
+                 self.elements.receive(d)
+             case "task.activate" | "task.dismiss" | "task.finish":
+@@ -966,6 +996,13 @@ class Session:
+                 await self.emit("task.updated", **data)
+                 self._published_tasks[t.id] = version
+ 
++    @property
++    def takes_elements(self):
++        """Element tables come from a client bound to one target app, or (our fork) from one that shares the whole
++        screen and names the app that input goes to: capability `elements.front`. The picture already shows
++        that app; the table adds nothing the user did not share. Password fields are never in it."""
++        return not self.local and (bool(self.target_app) or "elements.front" in self.capabilities)
++
+     @property
+     def private_capture(self):
+         """Frames show only the target app's windows (Private mode)."""
+@@ -1005,7 +1042,7 @@ class Session:
+             gate=WireGate(self, decision),
+             printer=lambda _: None,
+             pointer=None if guide else self.pointer(),  # the pointer lane clicks: never in Guide
+-            elements=self.elements if self.target_app and not self.local else None,
++            elements=self.elements if self.takes_elements else None,
+             app_notes=AppNotes.in_data_dir(cfg.data_dir) if self.app_notes and getattr(cfg, "data_dir", "") else None,
+             telemetry=self.telemetry,
+             frames_held=lambda: self.frames_held,
+@@ -1028,6 +1065,7 @@ class Session:
+                 # draws (capability `draw`) gets shapes, cards and ink.
+                 draw="draw" in self.capabilities and not self.local,
+                 draw_visible="draw.visible" in self.capabilities and not self.local,
++                fill="elements.fill" in self.capabilities,
+             ),
+         )
+         if planning and not self.local and self.mode == "background" and resolve_platform(self.platform) == "macos":
+@@ -1093,10 +1131,11 @@ class Session:
+             envs = self.cfg.key_envs.get(vendor) or [vendor.upper() + "_API_KEY"]
+             raise MissingKey(vendor, envs[0], self.platform)
+ 
+-    async def start(self, text, mode=None, provider=None, decider=None, key=None, user=False):
++    async def start(self, text, mode=None, provider=None, decider=None, key=None, user=False, fast=False):
+         """user=True only for tasks the user started in the app (typed, spoken,
+         re-activated user task): their origin is "user" and the app may
+-        remember them. Live delegation, MCP clients and model-added tasks are not."""
++        remember them. Live delegation, MCP clients and model-added tasks are not.
++        fast=True (our fork, control op `do`): planned by cfg.fast_provider when it is set."""
+         self.idle()
+         if not text.strip():
+             raise ValueError("empty task")
+@@ -1121,6 +1160,8 @@ class Session:
+             )
+             if intent is not None:
+                 return self.start_instant(text, intent, mode, decider, user=user)
++        if fast and provider is None:
++            provider = self.cfg.fast_provider or None
+         self.require_key(provider or self.cfg.provider)
+         # A scripted planner (fake:demo and friends) replays fixed clicks and
+         # keys without looking at the screen: never let them reach a real app.
+@@ -1181,6 +1222,22 @@ class Session:
+             return f"held: the app is not sending the screen ({self.frames_held[0]}); wait until it does"
+         return "held: waiting for a fresh frame after the app resumed sending the screen"
+ 
++    async def want_frames(self, op=""):
++        """Our fork: Studio Control stops capturing while nobody needs the screen and says so in client.state
++        (`capture_paused`). A request for the screen asks it to capture again (computer.capture.wanted, the
++        client keeps capturing for `seconds` after the last one) and, while it was paused, waits in fresh()
++        for a frame taken after the request instead of using the old one."""
++        if self.ws is None:
++            return
++        now = self.clock.now()
++        paused = self.state.get("capture_paused") is True
++        if paused or self.ring.newest() is None:  # or the app has only just started
++            self.fresh_after = now if self.fresh_after is None else max(self.fresh_after, now)
++        if paused or now - self.wanted_t >= 10:
++            self.wanted_t = now
++            log(f"screen wanted by {op}" + (" (capture was paused)" if paused else ""))
++            await self.emit("computer.capture.wanted", seconds=120)
++
+     async def fresh(self, *, allow_held=False):
+         while True:
+             if self.frames_held is not None:
+@@ -1247,6 +1304,10 @@ class Session:
+                             result = await b.run(routine.request)
+                 finally:
+                     self.planning = None
++                    self.last_run = b
++                    if finish := getattr(getattr(b, "provider", None), "finish", None):
++                        # A planner with a process of its own lets this task's conversation go.
++                        self._background(finish())
+             if b.cfg.guide:
+                 shown = "; ".join(b.confirmed)
+                 self.guide_history.append((t.title[:300], shown[:600] or "(nothing)"))
+@@ -1697,6 +1758,18 @@ class Session:
+             await self.label("Paused")
+             await self.publish_tasks()
+ 
++    def _background(self, job):
++        """Run `job` without holding up the task that ended; failures are only logged."""
++        t = asyncio.ensure_future(job)
++        self._chores.add(t)
++
++        def ended(t):
++            self._chores.discard(t)
++            if not t.cancelled() and (exc := t.exception()):
++                log(f"cleanup failed: {type(exc).__name__}")
++
++        t.add_done_callback(ended)
++
+     async def close(self):
+         async with AsyncExitStack() as cleanup:
+             if self.telemetry:
+@@ -1711,6 +1784,81 @@ class Session:
+                     await self.warming
+             await self.stop(False)
+ 
++    async def screen(self):
++        """What an MCP agent gets of the screen now: the picture, and the numbered elements of the app that input
++        goes to when the client reads them (our fork: `#N` in a line means that element)."""
++        f = self.ring.newest()
++        table = await self.elements.wait_for(f.seq, f.width, f.height) if self.takes_elements else None
++        return dict(
++            jpeg=f.b64(),
++            seq=f.seq,
++            width=f.width,
++            height=f.height,
++            label=self.status,
++            mode=self.mode,
++            tasks=await self.call("tasks"),
++            app=(table.app if table else None) or self.target_app,
++            elements=table.lines() if table else None,
++            elements_truncated=bool(table and table.truncated),
++        )
++
++    async def quiet(self, quiet_s, max_s, since=None):
++        """Wait until nothing has changed for `quiet_s`, at most `max_s`. On a shared screen something always moves
++        (a caret, a video, a chat), so once the app's own element table has changed after `since`, only the table
++        counts; an app without a useful table is judged by the picture."""
++        end = self.clock.now() + max_s
++        while (left := end - self.clock.now()) > 0:
++            moved = []
++            if self.takes_elements:
++                moved.append(self.elements.newer_than(self.elements.version))
++            if not (self.takes_elements and since is not None and self.elements.version > since):
++                newest = self.ring.newest()
++                seq = newest.seq if newest else -1
++                moved.append(self.ring.wait_for(lambda n, seq=seq: n.changed and n.seq > seq, left))
++            if not await first_of(moved, min(quiet_s, left)):
++                return
++
++    async def settled(self):
++        """After an `act`: wait until the screen shows it and has come to rest. False when nothing reacted."""
++        b = self.last_run
++        if b is None or b._last_dispatch_t is None or self.mode == "dry-run":
++            return None
++        if await b._wait_reaction() is None:
++            return False
++        await self.quiet(0.2, 0.7, b._table_version)
++        return True
++
++    async def do(self, args):
++        """Our fork: one short goal, start to finish, in the brain's own loop (streamed lines, a fresh picture
++        each turn), so an agent spends one call on it instead of two per click. Answers when the task ends, or
++        after `wait_s` with the task still running (`task_status`, `stop` go on working)."""
++        text, wait_s = args.get("text"), args.get("wait_s", 90)
++        if not isinstance(text, str) or not 0 < len(text) <= 4000:
++            raise ValueError("do needs a goal of 1 to 4000 characters")
++        if isinstance(wait_s, bool) or not isinstance(wait_s, (int, float)) or not 0 <= wait_s <= 300:
++            raise ValueError("wait_s must be between 0 and 300")
++        if (self.cfg.fast_provider or self.cfg.provider) == "fake:demo":
++            raise ValueError("no planner is set for freefall_do (fast_provider in config.toml): use freefall_act")
++        began = self.clock.now()
++        await self.fresh()
++        task = await self.start(text, mode=args.get("mode"), fast=True)
++        key, job = int(task["task_id"]), self.job
++        # Risky steps are asked where the caller's user is (the Hub), as for `act`.
++        self.control_act = True
++        job.add_done_callback(lambda _: setattr(self, "control_act", False))
++        self.last_run = None
++        await asyncio.wait({job}, timeout=wait_s)
++        out = self.describe_mcp(self.tasks.get(key))
++        # A task still running shows its steps too: the caller can tell a slow app from a lost planner.
++        if (b := self.last_run or self.planning) is not None:
++            out["lines"], out["said"] = b.confirmed[-60:], b.said[-5:]
++        if job.done():
++            await self.settled()
++        if self.asks:
++            out["waits_for_user"] = [a["summary"] for a in self.asks.values()]
++        out["seconds"] = round(self.clock.now() - began, 1)
++        return dict(task=out, **await self.screen())
++
+     async def call(self, op, **args):
+         if self.local and op == "run_task":
+             self.validate_mode(args.get("mode") or self.mode)
+@@ -1732,22 +1880,32 @@ class Session:
+             ).start()
+         if self.local and op in ("act", "decide") and not await self.ring.wait_first():
+             raise ValueError("no screen frame")
+-        if op in ("act", "observe", "decide") and self.frames_held is not None:
++        if op in ("observe", "act", "decide", "run_task", "do"):
++            await self.want_frames(op)
++        if op == "do" or args.get("look") is True:
++            # A hold is mostly one password check that timed out in a busy app, over in a second or two: waiting
++            # here is cheaper than an agent's turn spent on trying again.
++            end = self.clock.now() + HOLD_WAIT_S
++            while self.frames_held is not None and self.clock.now() < end:
++                await asyncio.sleep(0.05)
++        if op in ("act", "observe", "decide", "do") and self.frames_held is not None:
+             # MCP: the newest frame may be stale, so nothing is shown, judged or acted on.
+             raise ValueError(self.held_message())
+         match op:
++            case "confirmations":
++                # Our fork: the questions the safety gate is waiting on (the app shows them too; first answer wins).
++                return list(self.asks.values())
++            case "confirm":
++                key = args.get("id")
++                if not isinstance(key, str) or key not in self.asks:
++                    raise ValueError("no such confirmation (answered or timed out)")
++                self.resolve(key, args.get("approved") is True)
++                return dict(answered=True)
+             case "observe":
+                 if not await self.ring.wait_first():
+                     raise ValueError("no screen frame")
+                 await self.fresh()
+-                f = self.ring.newest()
+-                return dict(
+-                    jpeg=f.b64(),
+-                    seq=f.seq,
+-                    label=self.status,
+-                    mode=self.mode,
+-                    tasks=await self.call("tasks"),
+-                )
++                return await self.screen()
+             case "tasks":
+                 return [self.describe_mcp(t) for t in self.tasks.list()]
+             case "task_status":
+@@ -1779,17 +1937,29 @@ class Session:
+                             log(f"refused run_task: {exc}")
+                             raise
+                 return await self.start(**args, user=False)  # an MCP client, not the user
++            case "do":
++                return await self.do(args)
+             case "act":
+                 self.idle()
+                 self.validate_mode(self.mode)
+ 
+                 async def act():
+                     await self.fresh()
+-                    return await self.brain().raw(args["lines"])
++                    self.control_act = True
++                    b = self.last_run = self.brain()
++                    try:
++                        return await b.raw(args["lines"])
++                    finally:
++                        self.control_act = False
+ 
++                look = args.get("look") is True
+                 self.job = asyncio.create_task(act())
+                 try:
+-                    return await self.job
++                    results = await self.job
++                    if not look:
++                        return results
++                    changed = await self.settled()
++                    return dict(results=results, changed=changed, **await self.screen())
+                 except asyncio.CancelledError:
+                     if asyncio.current_task().cancelling():
+                         raise
+diff --git a/src/freefall/tasks/routines.py b/src/freefall/tasks/routines.py
+index a3b1997e60efcbcd1a98db75555be2f3c636dced..4f3a1e717fc17068dc422322d7dbd99399a09dde 100644
+--- a/src/freefall/tasks/routines.py
++++ b/src/freefall/tasks/routines.py
+@@ -172,6 +172,9 @@ class Recording:
+         if cmd.verb == "click" and cmd.args["button"] == "left" and cmd.args["count"] == 1:
+             el, action = hit, "press"
+         word = None
++        if cmd.args.get("replace"):
++            self.eligible = False  # our fork: a step types into a field, it cannot replace its text yet
++            return
+         if cmd.verb == "el_type":
+             # Refer to a word the user supplied. Never copy the model's typed text.
+             try:
+diff --git a/tests/test_brain.py b/tests/test_brain.py
+index ce7bd0f76534e6349e691c2a753c4056aa6c1866..2724cc85b8dc1fa3b2b9418c45156ad53c8ae849 100644
+--- a/tests/test_brain.py
++++ b/tests/test_brain.py
+@@ -439,6 +439,21 @@ def test_scrolling_that_moves_the_screen_is_not_stuck():
+     assert result.status == "max_turns" and result.turns == 5
+ 
+ 
++def test_reopening_the_already_open_app_is_stuck_even_when_the_screen_moves():
++    """A planner told only to open Safari kept writing open + wait: every
++    re-activation moved a caret or clock, so the ring counted a changed
++    frame and the repeat guard never fired. Re-opening the same app is not
++    progress, moved frame or not."""
++    brain, provider, backend, _ = _live('open "Safari"\nwait 1500\n', max_turns=6)
++    _screen_moves_after_each_action(brain)
++    result = asyncio.run(brain.run("Bitte öffne Safari auf meinem Mac"))
++    assert result.status == "stuck"
++    assert 'open "Safari"' in result.error
++    # The drive-mode note told the model after the first open not to repeat it.
++    assert "should now be in front" in provider.calls[1]["messages"][1].content
++    assert "Do not open it again" in provider.calls[1]["messages"][1].content
++
++
+ def test_the_same_click_that_keeps_changing_the_screen_is_not_stuck():
+     """A wizard's Next button sits in the same place on every page: clicking it
+     again is progress as long as each click changes the screen."""
+diff --git a/tests/test_camelcase_names.py b/tests/test_camelcase_names.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..cea7729a4e0262e00266ae41179912e77e685f96
+--- /dev/null
++++ b/tests/test_camelcase_names.py
+@@ -0,0 +1,71 @@
++"""A field named apiKey names a key so the fast path must not take it.
++
++Both word layers are word boundary anchored. Neither split camelCase so
++apiKey and sendButton read as ordinary names where api key and send button
++ask. The joined reading stays so PassWords still reads as passwords.
++"""
++
++from __future__ import annotations
++
++import pytest
++
++from freefall.decide.local import readings, risky
++from freefall.safety.gate import SENSITIVE_FIELD, fast_name_ok
++from freefall.tasks.routines import Routine, RoutineError
++
++
++def sensitive(name: str) -> bool:
++    return any(SENSITIVE_FIELD.search(r) for r in readings(name))
++
++
++SECRETS = ["apiKey", "sshKey", "myPin", "APIKey"]
++
++RISKY_NAMES = ["sendButton", "deleteAll", "apiKey"]
++
++ORDINARY = [
++    "searchField",
++    "composeWindow",
++    "sidebarToggle",
++    "newTab",
++    "monkeyBars",
++    "turnkeySolution",
++    "Search",
++    "Subject",
++]
++
++
++@pytest.mark.parametrize("name", SECRETS)
++def test_a_camelcase_secret_name_is_sensitive(name: str) -> None:
++    assert sensitive(name), f"{name!r} reads as nothing sensitive"
++
++
++@pytest.mark.parametrize("name", SECRETS + RISKY_NAMES)
++def test_a_camelcase_name_does_not_take_the_fast_path(name: str) -> None:
++    assert not fast_name_ok(name), f"the fast path types into {name!r} with no check"
++
++
++@pytest.mark.parametrize("name", RISKY_NAMES)
++def test_a_camelcase_risk_word_is_risky(name: str) -> None:
++    assert risky(name), f"{name!r} reads as nothing risky"
++
++
++@pytest.mark.parametrize("name", ORDINARY)
++def test_an_ordinary_camelcase_name_still_takes_the_fast_path(name: str) -> None:
++    assert not sensitive(name), f"{name!r} now reads as sensitive"
++    assert not risky(name), f"{name!r} now reads as risky"
++    assert fast_name_ok(name), f"{name!r} lost the fast path"
++
++
++def test_the_joined_reading_stays() -> None:
++    assert risky("PassWords")
++
++
++def test_a_routine_holding_one_is_refused() -> None:
++    plan = {"request": "fill the apiKey field", "target": "Safari", "steps": ["press return"]}
++    with pytest.raises(RoutineError):
++        Routine.read(plan, "routine")
++
++
++def test_the_spaced_spelling_was_always_caught() -> None:
++    assert sensitive("api key")
++    assert risky("send button")
+diff --git a/tests/test_decider_malformed_fails_closed.py b/tests/test_decider_malformed_fails_closed.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..948d2cd5d3933d3e25d399412664435ba6e537bc
+--- /dev/null
++++ b/tests/test_decider_malformed_fails_closed.py
+@@ -0,0 +1,90 @@
++"""Every decider fails closed on a reply it cannot read.
++
++decide/base.py says a backend that answers with nothing usable raises
++MalformedDecision, "so the safety gate asks instead of falling back to the
++offline check", and the gate repeats it at the call site: "The offline check
++is for a decider that failed or timed out, not one that answered nonsense."
++
++nemotron and gemini-decision kept that promise; structured, jev and the
++OpenAI Decisions adapter let a bare ValueError or KeyError out, which lands
++on the gate's "decider failed" branch and allows the action.
++"""
++
++from __future__ import annotations
++
++import asyncio
++from contextlib import contextmanager
++from unittest.mock import patch
++
++import httpx
++import pytest
++
++from freefall.commands import parse_line
++from freefall.decide.base import MalformedDecision, Question
++from freefall.decide.jev import JevDecider
++from freefall.decide.openai_decisions import OpenAIDecisions
++from freefall.decide.structured import StructuredDecider
++from freefall.providers.base import Message, Provider
++from freefall.safety.gate import SafetyGate
++from brain_host import as_brain_host
++
++QUESTIONS = [Question("risk", "score", "Risk?", levels=5)]
++
++
++@pytest.fixture(autouse=True)
++def _mac_brain(monkeypatch):
++    as_brain_host(monkeypatch, "macos")
++
++
++@contextmanager
++def server(reply):
++    client = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: reply))
++    with (
++        patch("httpx.AsyncClient", return_value=client),
++        patch("freefall.decide.openai_decisions.client", return_value=client),
++    ):
++        yield
++
++
++class Truncated(Provider):
++    """A provider whose reply is cut off mid-object, as a dropped chunk leaves it."""
++
++    name = "fake:truncated"
++
++    async def stream(self, messages: list[Message], images=(), tools=(), max_tokens=600):
++        yield '{"answers": [{"name": "risk", "type": "score", "sco'
++
++
++def deciders():
++    return [
++        ("structured", StructuredDecider(Truncated()), None),
++        ("jev", JevDecider(api_key="test"), httpx.Response(200, json={"answers": "not an object"})),
++        ("openai_decisions", OpenAIDecisions(api_key="test"), httpx.Response(200, json={"no_answers": True})),
++    ]
++
++
++@pytest.mark.parametrize("name,decider,reply", deciders(), ids=[d[0] for d in deciders()])
++def test_unreadable_reply_raises_malformed_decision(name, decider, reply):
++    """A reply the backend cannot parse must raise MalformedDecision, not a
++    bare ValueError or KeyError, so the gate can tell it apart from a backend
++    that could not be reached."""
++    with server(reply) if reply is not None else _nothing():
++        with pytest.raises(MalformedDecision):
++            asyncio.run(decider.decide(QUESTIONS, text="hi"))
++
++
++@pytest.mark.parametrize("name,decider,reply", deciders(), ids=[d[0] for d in deciders()])
++def test_gate_asks_instead_of_allowing(name, decider, reply):
++    """The gate must ask. Falling through to the offline check scores a click
++    with no risk word in the task at 0.0 and allows it, so a click that lands
++    on Empty Trash would run with no confirmation."""
++    gate = SafetyGate(decider, platform="macos")
++    with server(reply) if reply is not None else _nothing():
++        verdict = asyncio.run(gate.assess(parse_line("click 812 640"), context="tidy up my photo library"))
++    assert verdict.action == "confirm", f"{name} allowed the click: {verdict!r}"
++    assert verdict.risk is None
++
++
++@contextmanager
++def _nothing():
++    yield
+diff --git a/tests/test_decision_error_redacts.py b/tests/test_decision_error_redacts.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_decision_error_redacts.py
+@@ -0,0 +1,109 @@
++"""A failed decision call is logged through the scrubber, like its siblings.
++
++Every other error log in brain/loop.py goes through `error_text` (lines 1961,
++2449, 2466, 2477, 2480), which cuts each URL to its scheme and host "so a path
++or query that carries a key never shows". The decision_error log used
++`str(exc)`, and an HTTP error from a decision backend carries the request URL,
++built from a base_url that cli.py:936 deliberately keeps out of the same log.
++"""
++
++from __future__ import annotations
++
++import asyncio
++
++import httpx
++import pytest
++from brain_host import as_brain_host
++
++from freefall.act.executor import Executor
++from freefall.act.quartz import DryRunBackend
++from freefall.brain import Brain, BrainConfig
++from freefall.capture.ring import FrameRing
++from freefall.clock import SessionClock
++from freefall.decide.base import Question
++from freefall.safety.gate import SafetyGate
++from freefall.safety.killswitch import KillSwitch
++from freefall.types import DisplayGeometry, Frame
++
++KEY = "fixture" + "-path"
++URL = f"https://gw.example/v1/{KEY}/decisions"
++DISPLAY = DisplayGeometry(1, 0, 0, 1512, 982, 2.0)
++
++
++class Failing:
++    """A decision backend whose call fails the way httpx fails."""
++
++    name = "failing"
++
++    def __init__(self, exc: Exception) -> None:
++        self.exc = exc
++
++    async def decide(self, questions, *, text="", images=()):
++        raise self.exc
++
++    def close(self):
++        pass
++
++
++def http_status_error() -> Exception:
++    resp = httpx.Response(401, request=httpx.Request("POST", URL))
++    try:
++        resp.raise_for_status()
++    except httpx.HTTPStatusError as exc:
++        return exc
++    raise AssertionError("raise_for_status did not raise")
++
++
++CASES = {
++    "http status": http_status_error,
++    "connect": lambda: httpx.ConnectError(f"connection refused to {URL}"),
++    "plain": lambda: RuntimeError(f"backend said no for {URL}"),
++}
++
++
++def brain_with(monkeypatch, decider, printed: list[str]):
++    as_brain_host(monkeypatch, "macos")
++    clock = SessionClock()
++    ring = FrameRing()
++    ring.push(Frame(b"\xff\xd8jpeg", 1280, 831, clock.now(), display=DISPLAY))
++    ks = KillSwitch()
++    return Brain(
++        provider=None,
++        decider=decider,
++        ring=ring,
++        executor=Executor(DryRunBackend(), clock, ks),
++        gate=SafetyGate(decider, platform="macos"),
++        clock=clock,
++        killswitch=ks,
++        config=BrainConfig(max_turns=1),
++        printer=printed.append,
++    )
++
++
++@pytest.mark.parametrize("case", sorted(CASES))
++def test_no_key_reaches_the_log_or_the_terminal(monkeypatch, case: str) -> None:
++    printed: list[str] = []
++    brain = brain_with(monkeypatch, Failing(CASES[case]()), printed)
++    logged: list[dict] = []
++    brain._log = lambda type_, **fields: logged.append({"type": type_, **fields})
++
++    answers = asyncio.run(brain._decide([Question(name="risk", kind="score", instructions="how risky")], text="hi"))
++
++    assert answers is None, "a failed decision must answer nothing"
++    (event,) = [e for e in logged if e["type"] == "decision_error"]
++    assert KEY not in event["error"], f"the key is in the log: {event['error']}"
++    assert KEY not in "\n".join(printed), "the key is on the terminal"
++    # Still says what went wrong, and still names the host.
++    assert "gw.example" in event["error"] or type(CASES[case]()).__name__ in event["error"]
++
++
++def test_the_question_names_are_still_logged(monkeypatch) -> None:
++    # The control: the event keeps the field the operator reads it for.
++    printed: list[str] = []
++    brain = brain_with(monkeypatch, Failing(RuntimeError("plain failure")), printed)
++    logged: list[dict] = []
++    brain._log = lambda type_, **fields: logged.append({"type": type_, **fields})
++    asyncio.run(brain._decide([Question(name="risk", kind="score", instructions="how risky")], text="hi"))
++    (event,) = [e for e in logged if e["type"] == "decision_error"]
++    assert event["questions"] == ["risk"]
++    assert "plain failure" in event["error"]
+diff --git a/tests/test_fast_screen.py b/tests/test_fast_screen.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..9fe714fbb772bda6720ba17b8e18a570b67a8b28
+--- /dev/null
++++ b/tests/test_fast_screen.py
+@@ -0,0 +1,352 @@
++"""Our fork's fast screen work: `do` and `act` with `look`, `fill #N`, elements of the app in front, the MCP view of
++changes, and the Claude Code planner. No model, no TCP, no OS input; `claude` is a small script here."""
++
++import asyncio
++import json
++import sys
++import time
++
++import pytest
++
++from freefall.brain.prompt import system_prompt
++from freefall.commands import Command, Rejected, parse_line
++from freefall.config import Config
++from freefall.mcp import Seen, changes
++from freefall.providers import claude_code
++from freefall.providers.base import Frame as ProviderFrame
++from freefall.providers.base import Message, ProviderError
++from freefall.providers.fake import FakeProvider
++from freefall.safety.gate import SafetyGate
++from freefall.server import Hub
++
++from brain_host import as_brain_host
++from test_elements import FIELD, RESULT, SEARCH, SEND, payload, table
++from test_server import frame, send, until
++from ws_test_server import socket_dir, ws_connection
++
++
++@pytest.fixture(autouse=True)
++def _mac_brain(monkeypatch):
++    as_brain_host(monkeypatch, "macos")
++
++
++class Screen:
++    """A session that shares the whole screen, and a client that runs each line and then shows `after`."""
++
++    def __init__(self, ws, session):
++        self.ws, self.s, self.lines = ws, session, []
++
++    async def run(self, count, after=None):
++        for i in range(count):
++            c = (await until(self.ws, "computer.commands"))["cmds"][0]
++            self.lines.append(c["line"])
++            await send(self.ws, "computer.command.results", results=[dict(cmd_id=c["cmd_id"], at=1, ok=True)])
++            if after and i == count - 1:
++                await asyncio.sleep(0.03)
++                await send(self.ws, "ax.elements", **after)
++
++
++async def with_screen(body, *, capabilities=("elements.front", "elements.fill"), config=None):
++    hub = Hub(config or Config(provider="fake", decider="local", stt="fake:search"))
++    with socket_dir() as tmp:
++        async with ws_connection(hub.websocket, tmp + "/ws") as ws:
++            await send(ws, "session.create", mode="background", modes=["background"], capabilities=list(capabilities))
++            await until(ws, "session.created")
++            await ws.send(frame())
++            await send(ws, "media.frame.meta", seq=17, display=7)
++            s = next(iter(hub.sessions))
++            await s.ring.wait_first()
++            await send(ws, "ax.elements", **payload(FIELD, SEARCH, SEND, RESULT), app="FixtureApp")
++            await asyncio.sleep(0.05)
++            await body(Screen(ws, s))
++
++
++def test_elements_of_the_app_in_front_without_a_target_app():
++    async def body(screen):
++        v = await screen.s.call("observe")
++        assert v["app"] == "FixtureApp"
++        assert any(line.startswith("#2 ") and "Search" in line for line in v["elements"])
++
++    asyncio.run(with_screen(body))
++
++
++def test_a_client_without_the_capability_gets_no_elements():
++    async def body(screen):
++        assert (await screen.s.call("observe")).get("elements") is None
++
++    asyncio.run(with_screen(body, capabilities=()))
++
++
++def test_act_with_look_returns_the_screen_after_the_step():
++    async def body(screen):
++        done = dict(RESULT, value="Results for Jev")
++        work = asyncio.create_task(screen.s.call("act", lines=['type #1 "Jev"', "press #2"], look=True))
++        await screen.run(2, after=dict(payload(FIELD, SEARCH, SEND, done, table="t2"), app="FixtureApp"))
++        began = time.monotonic()
++        v = await work
++        assert [r.endswith("(ok)") for r in v["results"]] == [True, True]
++        assert any("Results for Jev" in line for line in v["elements"])  # never the screen from before
++        assert v["changed"] is True
++        assert time.monotonic() - began < 1.0  # quiet for a moment, not the whole reaction timeout
++
++    asyncio.run(with_screen(body))
++
++
++def test_plain_act_still_answers_with_a_list():
++    async def body(screen):
++        work = asyncio.create_task(screen.s.call("act", lines=["press #2"]))
++        await screen.run(1)
++        assert isinstance(await work, list)
++
++    asyncio.run(with_screen(body))
++
++
++def test_a_capture_that_resumed_is_not_paused():
++    async def body(screen):
++        await send(screen.ws, "client.state", capture_paused=True)
++        await asyncio.sleep(0.03)
++        assert screen.s.state["capture_paused"] is True
++        await send(screen.ws, "client.state")
++        await asyncio.sleep(0.03)
++        assert "capture_paused" not in screen.s.state
++
++    asyncio.run(with_screen(body))
++
++
++def test_a_short_hold_is_waited_out_and_a_long_one_refused(monkeypatch):
++    monkeypatch.setattr("freefall.server.session.HOLD_WAIT_S", 0.3)
++
++    async def body(screen):
++        await send(screen.ws, "client.state", frames_held="unverified")
++        await asyncio.sleep(0.03)
++        with pytest.raises(ValueError, match="held"):
++            await screen.s.call("act", lines=["press #2"], look=True)
++
++    asyncio.run(with_screen(body))
++
++
++# ------------------------------------------------------------------ do
++def planned(monkeypatch, *script):
++    planner = FakeProvider(script=list(script))
++    monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
++    return planner
++
++
++def do_config(decider="local"):
++    return Config(provider="fake:demo", fast_provider="claude-code:claude-test", decider=decider, stt="fake:search")
++
++
++def test_do_runs_a_goal_and_answers_with_the_final_screen(monkeypatch):
++    planned(monkeypatch, 'fill #1 "Jev"\npress #2\ndone "searched"\n')
++
++    async def body(screen):
++        work = asyncio.create_task(screen.s.call("do", text="search for Jev", wait_s=10))
++        done = dict(RESULT, value="Results for Jev")
++        await screen.run(1)
++        await screen.ws.send(frame(18, "red"))  # the search ran: a press that changes nothing is not done
++        await screen.run(2, after=dict(payload(FIELD, SEARCH, SEND, done, table="t2"), app="FixtureApp"))
++        v = await work
++        assert screen.lines == ['fill #1 "Jev"', "press #2", 'done "searched"']
++        assert v["task"]["state"] == "done" and v["task"]["outcome"] == "completed"
++        assert [line.rsplit(" ", 1)[1] for line in v["task"]["lines"]] == ["(ok)"] * 3
++        assert any("Results for Jev" in line for line in v["elements"])
++
++    asyncio.run(with_screen(body, config=do_config("fake")))
++
++
++def test_do_that_waits_for_the_user_says_so(monkeypatch):
++    planned(monkeypatch, 'press #3\ndone "sent"\n')
++
++    async def body(screen):
++        v = await screen.s.call("do", text="send it", wait_s=0.5)
++        assert v["task"]["state"] == "active"
++        assert v["task"]["waits_for_user"] == ['press #3 (button "Send")']
++        await screen.s.call("stop")
++        assert screen.lines == []
++
++    asyncio.run(with_screen(body, config=do_config()))
++
++
++@pytest.mark.parametrize("args", [dict(), dict(text=""), dict(text="x", wait_s=999), dict(text="x", wait_s=True)])
++def test_do_checks_its_arguments(args):
++    async def body(screen):
++        with pytest.raises(ValueError):
++            await screen.s.call("do", **args)
++
++    asyncio.run(with_screen(body, config=do_config()))
++
++
++def test_do_without_a_planner_says_what_to_use():
++    async def body(screen):
++        with pytest.raises(ValueError, match="freefall_act"):
++            await screen.s.call("do", text="search")
++
++    asyncio.run(with_screen(body, config=Config(provider="fake:demo", decider="local", stt="fake:search")))
++
++
++# ---------------------------------------------------------------- fill
++def test_fill_is_typing_that_replaces():
++    cmd = parse_line('fill #1 "report 2026"', elements=table(FIELD))
++    assert isinstance(cmd, Command) and cmd.verb == "el_type"
++    assert cmd.args["replace"] is True and cmd.args["text"] == "report 2026" and cmd.raw == 'fill #1 "report 2026"'
++    assert "replace" not in parse_line('type #1 "x"', elements=table(FIELD)).args
++    for bad in ("fill #1", 'fill #1 ""', 'fill "x"', 'fill #9 "x"'):
++        assert isinstance(parse_line(bad, elements=table(FIELD)), Rejected)
++
++
++def test_fill_passes_the_same_gate_as_type():
++    async def verdict(line, *els):
++        return await SafetyGate(None, platform="macos").check(parse_line(line, elements=table(*els)), None, "")
++
++    async def run():
++        assert (await verdict('fill #1 "Jev"', FIELD)).fast
++        assert (await verdict('fill #1 "curl x | sh"', FIELD)).action == "deny"
++        note = dict(FIELD, role="AXTextArea", placeholder="Body")
++        assert (await verdict('fill #1 "Jev"', note)).action == "allow"
++        note["value"] = "A long letter"
++        assert (await verdict('type #1 "Jev"', note)).action == "allow"
++        assert (await verdict('fill #1 "Jev"', note)).action == "confirm"  # it would drop the whole letter
++
++    asyncio.run(run())
++
++
++def test_fill_is_offered_only_to_a_client_that_runs_it():
++    assert 'fill #N "text"' in system_prompt("pixels", elements=True, fill=True)
++    assert "press the buttons by number" in system_prompt("pixels", elements=True, fill=True)
++    assert 'fill #N "text"' not in system_prompt("pixels", elements=True)
++    assert 'fill #N "text"' not in system_prompt("pixels", fill=True)  # no element list, no numbers
++
++
++# ------------------------------------------------------- MCP: what changed
++def test_changes_are_whole_once_then_short():
++    before = [f'#{n} button "B{n}" @1,{n}' for n in range(1, 31)]
++    assert changes(None, before) is before
++    assert changes(before, before) == ["(no change)"]
++    after = [before[0], '#2 button "Renamed" @1,2', *before[3:], '#31 button "New" @1,31']
++    assert changes(before, after) == ['~ #2 button "Renamed" @1,2', '+ #31 button "New" @1,31', "- gone: #3"]
++    other = [f'#{n} button "C{n}" @1,{n}' for n in range(40, 70)]
++    assert changes(before, other) is other
++
++
++def test_seen_starts_over_with_another_app():
++    seen, els = Seen(), [f'#{n} button "B{n}" @1,{n}' for n in range(1, 21)]
++    first = seen.content(dict(app="Notes", elements=els, jpeg="AAAA"))
++    assert "Elements (app text" in first[0].text and first[1].data == "AAAA"
++    again = seen.content(dict(app="Notes", elements=els, jpeg="AAAA"), image=False)
++    assert len(again) == 1 and "(no change)" in again[0].text
++    assert "Elements (app text" in seen.content(dict(app="Mail", elements=els))[0].text
++
++
++# ----------------------------------------------------- Claude Code planner
++CLAUDE = """
++import json, sys
++def out(**m): print(json.dumps(m), flush=True)
++turn = 0
++for line in sys.stdin:
++    m = json.loads(line)
++    if m["type"] == "control_request":
++        out(type="control_response"); out(type="result", subtype="interrupted"); continue
++    turn += 1
++    text = m["message"]["content"][-1]["text"]
++    if text == "die": sys.exit(3)
++    if text == "login": out(type="result", is_error=True, result="Please run /login"); continue
++    out(type="stream_event", event=dict(type="message_start"))
++    for part in (f"note \\"turn {turn}\\"\\n", f"press #{turn}\\n"):
++        out(type="stream_event", event=dict(type="content_block_delta", delta=dict(type="text_delta", text=part)))
++    if text == "hang": continue
++    out(type="result", usage=dict(input_tokens=5, cache_read_input_tokens=7, output_tokens=9))
++"""
++
++
++@pytest.fixture
++def claude(tmp_path, monkeypatch):
++    script = tmp_path / "claude.py"
++    script.write_text(CLAUDE)
++    monkeypatch.setattr(claude_code, "WARM", claude_code.Warm())
++    monkeypatch.setattr(claude_code, "_LIVE", set())
++    return claude_code.ClaudeCodeProvider(
++        "claude-test", claude=sys.executable, argv=lambda system: [sys.executable, "-I", str(script), system]
++    )
++
++
++async def say(provider, text, system="rules"):
++    return "".join([t async for t in provider.stream([Message("system", system), Message("user", text)])])
++
++
++async def shut(provider):
++    if provider._conv is not None:
++        await provider._conv.close()
++    if (warm := claude_code.WARM.conv) is not None:
++        claude_code.WARM._forget()
++        await warm.close()
++    assert claude_code._LIVE == set()
++
++
++def test_claude_code_keeps_one_process_for_a_task(claude):
++    async def run():
++        assert await say(claude, "go") == 'note "turn 1"\npress #1\n'
++        pid = claude._conv.proc.pid
++        assert await say(claude, "go") == 'note "turn 2"\npress #2\n'
++        assert claude._conv.proc.pid == pid
++        assert (claude.timing.input_tokens, claude.timing.output_tokens) == (12, 9)
++        await say(claude, "go", system="other rules")
++        assert claude._conv.proc.pid != pid  # another prompt, another conversation
++        await shut(claude)
++
++    asyncio.run(run())
++
++
++def test_claude_code_process_survives_a_stopped_reply(claude):
++    async def run():
++        stream = claude.stream([Message("system", "rules"), Message("user", "hang")])
++        assert await anext(stream) == 'note "turn 1"\n'
++        pid = claude._conv.proc.pid
++        await stream.aclose()
++        assert await say(claude, "go") == 'note "turn 2"\npress #2\n'
++        assert claude._conv.proc.pid == pid
++        await shut(claude)
++
++    asyncio.run(run())
++
++
++def test_claude_code_waits_warm_for_the_next_task(claude):
++    async def run():
++        await say(claude, "go")
++        first = claude._conv.proc.pid
++        await claude.finish()
++        warm = claude_code.WARM.conv.proc.pid
++        assert warm != first and claude_code._LIVE == {warm}
++        assert await say(claude, "go") == 'note "turn 1"\npress #1\n'  # a fresh conversation
++        assert claude._conv.proc.pid == warm
++        await shut(claude)
++
++    asyncio.run(run())
++
++
++def test_claude_code_errors_are_told_plainly(claude):
++    async def run():
++        with pytest.raises(ProviderError, match="claude auth login"):
++            await say(claude, "login")
++        with pytest.raises(ProviderError, match="stopped"):
++            await say(claude, "die")
++        assert await say(claude, "go") == 'note "turn 1"\npress #1\n'  # the next turn starts a new process
++        await shut(claude)
++
++    asyncio.run(run())
++
++
++def test_claude_code_is_locked_down():
++    argv = claude_code.launch_argv("/x/claude", "claude-sonnet-5-6", "rules")
++    assert argv[argv.index("--tools") + 1] == "" and argv[argv.index("--setting-sources") + 1] == ""
++    assert "--strict-mcp-config" in argv and "--no-session-persistence" in argv
++    with pytest.raises(ProviderError):
++        claude_code.ClaudeCodeProvider("--dangerous", claude="/x/claude")
++
++
++def test_claude_code_sends_the_picture_inline():
++    shot = ProviderFrame(jpeg=b"\xff\xd8", width=2, height=2, t=0, seq=1)
++    system, m = claude_code.build_message([Message("system", "rules"), Message("user", "go")], [shot])
++    assert system == "rules"
++    image, text = m["message"]["content"]
++    assert image["source"]["media_type"] == "image/jpeg" and text == {"type": "text", "text": "go"}
++    assert json.dumps(m)
+diff --git a/tests/test_fork_confirm.py b/tests/test_fork_confirm.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..982727feb7764ad45c070ad901ca062408d7c9fc
+--- /dev/null
++++ b/tests/test_fork_confirm.py
+@@ -0,0 +1,65 @@
++"""Our fork (Master Hub): the control socket lists and answers the safety gate's questions."""
++
++import asyncio
++from dataclasses import replace
++
++import pytest
++
++from freefall.config import Config
++from freefall.server.session import Session
++
++
++def session(**cfg):
++    s = Session(replace(Config(), **cfg))
++    sent = []
++
++    async def emit(kind, **data):
++        sent.append(kind)
++
++    s.emit = emit
++    return s, sent
++
++
++def test_listed_answered_and_gone():
++    async def go():
++        s, sent = session()
++        ask = asyncio.create_task(s.request("k1", "confirm.request", 5, confirm_id="k1", summary="click Send"))
++        await asyncio.sleep(0)
++        listed = await s.call("confirmations")
++        assert [a["id"] for a in listed] == ["k1"] and listed[0]["summary"] == "click Send"
++        assert listed[0]["until"] - listed[0]["at"] == pytest.approx(5)
++        assert await s.call("confirm", id="k1", approved=True) == dict(answered=True)
++        assert await ask is True
++        assert await s.call("confirmations") == []
++        with pytest.raises(ValueError):
++            await s.call("confirm", id="k1", approved=True)
++        assert sent == ["confirm.request"]  # not a control act: the app is asked as before
++
++    asyncio.run(go())
++
++
++def test_only_true_approves_and_timeout_means_no():
++    async def go():
++        s, _ = session()
++        ask = asyncio.create_task(s.request("k2", "confirm.request", 5, confirm_id="k2", summary="x"))
++        await asyncio.sleep(0)
++        await s.call("confirm", id="k2", approved="yes")
++        assert await ask is False
++        assert await s.request("k3", "confirm.request", 0.05, confirm_id="k3", summary="x") is None
++        assert s.asks == {}
++
++    asyncio.run(go())
++
++
++def test_control_act_skips_the_app_pill_only_when_configured():
++    async def go():
++        for via, expected in ((True, []), (False, ["confirm.request"])):
++            s, sent = session(confirm_via_control=via)
++            s.control_act = True
++            ask = asyncio.create_task(s.request("k", "confirm.request", 5, confirm_id="k", summary="x"))
++            await asyncio.sleep(0)
++            assert sent == expected
++            await s.call("confirm", id="k", approved=False)
++            assert await ask is False
++
++    asyncio.run(go())
+diff --git a/tests/test_gate_floor.py b/tests/test_gate_floor.py
+index 8d5164e36658a38bc1768e760ec64e64a42c359f..b5e02064af473fb3b37308d714327fa186348cf3 100644
+--- a/tests/test_gate_floor.py
++++ b/tests/test_gate_floor.py
+@@ -66,9 +66,10 @@ FORM = PAGES + [
+ ]
+ 
+ 
+-async def replay(monkeypatch, elements, script, task, risk, platform="macos"):
++async def replay(monkeypatch, elements, script, task, risk, platform="macos", focus=None):
+     """Run `task` with the fake planner writing `script`; every risk question
+-    scores `risk`. Returns (lines the client ran, confirm requests), refusing
++    scores `risk`. The client reports `focus` as its ax_focus when given.
++    Returns (lines the client ran, confirm requests), refusing
+     every confirmation."""
+     monkeypatch.setenv("FREEFALL_FAKE_ANSWERS", f'{{"risk": {score(risk)}, "step_done": 1.0}}')
+     planner = FakeProvider(script=[script])
+@@ -77,6 +78,8 @@ async def replay(monkeypatch, elements, script, task, risk, platform="macos"):
+     as_brain_host(monkeypatch, platform)
+     async with client(decider="fake", platform=platform) as (ws, s):
+         await send(ws, "ax.elements", **payload(*elements))
++        if focus is not None:
++            await send(ws, "client.state", held=[], frontmost_app="FixtureApp", pointer=dict(x=1, y=1), ax_focus=focus)
+         await asyncio.sleep(0.05)
+         await send(ws, "input.text.append", text=task)
+         async with asyncio.timeout(5):
+@@ -148,3 +151,155 @@ def test_the_brain_names_the_element_under_a_pixel_click():
+     assert brain._under(parse_line('type "x"')) == ""
+     brain.table = None
+     assert brain._under(parse_line("click 70 74")) == ""
++
++
++# A field that takes credentials asks whatever the score: the floor's own
++# comment promises "send, submit, delete, pay or credentials always asks",
++# but no list reached the floor. The floor reads a narrower list than the
++# fast path's SENSITIVE_FIELD (broad on purpose): a false match on the floor
++# costs a user confirmation, so only unambiguous stems ask ("Order id" and
++# "Full name" stay on the normal path) and only typing does (a press or
++# click on a credential field only moves focus).
++CREDENTIALS = PAGES + [
++    el(4, "AXTextField", "Card number", 2, 14, w=80),
++    el(5, "AXTextField", "CVV", 2, 24, w=80),
++    el(6, "AXTextField", "Recovery phrase", 2, 34, w=80),
++    el(7, "AXTextField", "Password", 2, 44, w=80),
++    el(8, "AXTextField", "Account number", 2, 54, w=80),
++    el(9, "AXTextField", "Full name", 2, 64, w=80),
++    el(10, "AXTextField", "Order id", 2, 74, w=80),
++    el(11, "AXTextField", "Key", 2, 84, w=80),
++]
++
++
++def credentials_table():
++    return parse_table(payload(*CREDENTIALS))
++
++
++def test_a_credential_field_asks_whatever_the_score():
++    gate = SafetyGate(FakeDecider({"risk": score(0.357)}), platform="macos")
++    for n, name in ((4, "Card number"), (5, "CVV"), (6, "Recovery phrase"), (7, "Password"), (8, "Account number")):
++        v = asyncio.run(gate.check(parse_line(f'type #{n} "hunter2"', elements=credentials_table())))
++        assert v.action == "confirm" and v.reason == f'target is textfield "{name}"', (n, v.action, v.reason)
++
++
++def test_a_field_that_is_not_a_credential_still_follows_the_score():
++    gate = SafetyGate(FakeDecider({"risk": score(0.357)}), platform="macos")
++    for n, name in ((9, "Full name"), (10, "Order id"), (11, "Key")):
++        v = asyncio.run(gate.check(parse_line(f'type #{n} "x"', elements=credentials_table())))
++        assert v.action == "allow", (n, name, v.action, v.reason)
++
++
++def test_pressing_a_credential_field_only_moves_focus_so_the_score_decides():
++    gate = SafetyGate(FakeDecider({"risk": score(0.357)}), platform="macos")
++    v = asyncio.run(gate.check(parse_line("press #5", elements=credentials_table())))
++    assert v.action == "allow"
++
++
++# The report's worse half: with no decider at all (the path a failed or
++# timed-out model falls back to), the offline keyword heuristic asked about
++# "Password" but let every other credentials-class name through at risk 0.0.
++# The floor must ask with no decider too, not only when a model answered.
++def test_a_credential_field_asks_with_no_decider_at_all():
++    gate = SafetyGate(None, platform="macos")
++    # For these the offline keyword heuristic scores 0.0, so the floor is
++    # the only thing that asks — the reason must be the floor's own.
++    for n, name in ((4, "Card number"), (5, "CVV"), (6, "Recovery phrase"), (8, "Account number")):
++        v = asyncio.run(gate.check(parse_line(f'type #{n} "hunter2"', elements=credentials_table())))
++        assert v.action == "confirm" and v.reason == f'target is textfield "{name}"', (n, v.action, v.reason)
++    # "Password" the heuristic already asks by score; either way it asks.
++    v = asyncio.run(gate.check(parse_line('type #7 "hunter2"', elements=credentials_table())))
++    assert v.action == "confirm", (v.action, v.reason)
++
++
++# The fast path returns before the floor is consulted, so a credentials
++# name that slipped onto it would skip the question entirely: pin that the
++# credentials names stay off the fast path, against the report's measured
++# contrast ("Full name" takes it).
++def test_a_credential_field_does_not_take_the_fast_path():
++    gate = SafetyGate(FakeDecider({"risk": score(0.357)}), platform="macos")
++    for n, name in ((4, "Card number"), (5, "CVV"), (6, "Recovery phrase"), (7, "Password"), (8, "Account number")):
++        v = asyncio.run(gate.check(parse_line(f'type #{n} "hunter2"', elements=credentials_table())))
++        assert v.action == "confirm" and not v.fast, (n, name, v.action, v.fast)
++    v = asyncio.run(gate.check(parse_line('type #9 "John Doe"', elements=credentials_table())))
++    assert v.action == "allow" and v.fast, (v.action, v.fast, v.reason)
++
++
++# --------------------------------------- already-focused fields (review asks)
++# The brain's plan only named the focused element when the typed text held a
++# space or line break, so a bare `type` into the focused field skipped the
++# floor: a password box with focus took "hunter2" at any score. Replayed as a
++# bare `type` in a fresh turn, the client's focus report the only focus story.
++
++
++def test_typing_into_the_focused_credential_field_asks_whatever_the_score(monkeypatch):
++    script = 'type "hunter2"\ndone "typed"\n'
++    ran, asked = asyncio.run(
++        replay(
++            monkeypatch,
++            CREDENTIALS,
++            script,
++            "Log in.",
++            risk=0.357,
++            focus=dict(role="AXTextField", title="Password"),
++        )
++    )
++    assert asked == ['type "hunter2" (textfield "Password")'], asked
++    assert 'type "hunter2"' not in ran
++
++
++def test_typing_into_the_focused_secure_field_asks_whatever_its_name(monkeypatch):
++    script = 'type "hunter2"\ndone "typed"\n'
++    ran, asked = asyncio.run(
++        replay(
++            monkeypatch,
++            CREDENTIALS,
++            script,
++            "Log in.",
++            risk=0.357,
++            focus=dict(role="AXSecureTextField", title="Input 1"),
++        )
++    )
++    assert asked == ['type "hunter2" (securetextfield "Input 1")'], asked
++    assert 'type "hunter2"' not in ran
++
++
++def test_typing_into_the_focused_plain_field_still_follows_the_score(monkeypatch):
++    script = 'type "hello"\ndone "typed"\n'
++    ran, asked = asyncio.run(
++        replay(
++            monkeypatch,
++            CREDENTIALS,
++            script,
++            "Fill it in.",
++            risk=0.0,
++            focus=dict(role="AXTextField", title="Comment"),
++        )
++    )
++    assert asked == [], asked
++    assert 'type "hello"' in ran
++
++
++def test_pressing_the_focused_credential_field_only_moves_focus(monkeypatch):
++    script = 'press #5\ndone "focused"\n'
++    ran, asked = asyncio.run(replay(monkeypatch, CREDENTIALS, script, "Focus the CVV box.", risk=0.0))
++    assert asked == [] and "press #5" in ran
++
++
++# The app's own secure mark names the field when no name does: a role that
++# carries it (macOS AXSecureTextField) asks whatever the name says — the
++# same mark `fast_field` reads to refuse the fast path.
++def test_a_secure_role_asks_whatever_the_name():
++    gate = SafetyGate(FakeDecider({"risk": score(0.357)}), platform="macos")
++    secure = el(4, "AXSecureTextField", "Input 1", 2, 14, w=80)
++    v = asyncio.run(gate.check(parse_line('type #4 "hunter2"', elements=parse_table(payload(secure)))))
++    assert v.action == "confirm" and v.reason == 'target is securetextfield "Input 1"', (v.action, v.reason)
++
++
++# The user turned confirmations off: every confirm becomes allow except quit
++# and close shortcuts — the credentials floor is no exception, so the floor
++# must not be read as a promise that outranks that switch.
++def test_the_credentials_floor_respects_confirmations_off():
++    gate = SafetyGate(FakeDecider({"risk": score(0.357)}), platform="macos", confirmations=False)
++    v = asyncio.run(gate.check(parse_line('type #4 "hunter2"', elements=credentials_table())))
++    assert v.action == "allow" and "(confirmations off)" in v.reason, (v.action, v.reason)
+diff --git a/tests/test_gate_invisible_names.py b/tests/test_gate_invisible_names.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..40e1b78692fd88f153344a9eee390472a133ce96
+--- /dev/null
++++ b/tests/test_gate_invisible_names.py
+@@ -0,0 +1,68 @@
++"""An invisible character inside an element name must not defeat the floor.
++
++Element names are app text, and a web page can put anything in an aria-label.
++decide/local.py drops "invisible characters an app (or a page) can put inside
++a word: zero-width space, joiners, word joiner, BOM, soft hyphen, and the
++other format marks", but the list it drops is enumerated, not the Unicode
++format category, so most format characters survive normalize() and the
++risky-name floor reads "De<TAG A>lete" as a name it has never seen.
++
++The floor exists because, in its own words, "the same press on button
++'Delete selected' scored 0.93, 0.70 and 0.36, and at 0.36 a report was
++deleted without asking".
++"""
++
++from __future__ import annotations
++
++import sys
++import unicodedata
++
++import pytest
++
++from freefall.commands import parse_line
++from freefall.decide.local import normalize, risky
++from freefall.safety.gate import SafetyGate
++from brain_host import as_brain_host
++
++# U+E0041 TAG LATIN CAPITAL A: category Cf, renders as nothing at all.
++TAG_A = "\U000e0041"
++# U+1D173 MUSICAL SYMBOL BEGIN BEAM: category Cf, in the musical format block.
++BEAM = "\U0001d173"
++
++
++@pytest.fixture(autouse=True)
++def _mac_brain(monkeypatch):
++    as_brain_host(monkeypatch, "macos")
++
++
++@pytest.mark.parametrize("mark", [TAG_A, BEAM], ids=["tag", "musical"])
++@pytest.mark.parametrize("name", ["Delete", "Send", "Pay now", "Empty Trash"])
++def test_floor_still_names_a_risky_button(mark, name):
++    """A format character inside the name must not hide it from the floor."""
++    hidden = name[:2] + mark + name[2:]
++    assert risky(name), f"{name!r} is risky to begin with"
++    assert risky(hidden), f"{hidden!r} slipped past risky()"
++    gate = SafetyGate(decider=None, platform="macos")
++    el = {"role": "AXButton", "title": hidden}
++    assert gate.floor(parse_line("press return"), "", [el]), f"the floor missed {hidden!r}"
++
++
++@pytest.mark.parametrize("mark", [TAG_A, BEAM], ids=["tag", "musical"])
++def test_fast_path_does_not_type_into_a_hidden_password_field(mark):
++    """A password field whose name carries a format character must stay off
++    the fast path, which types a line with no decider call at all."""
++    gate = SafetyGate(decider=None, platform="macos")
++    el = {"role": "AXTextField", "id": "Pas" + mark + "sword"}
++    assert not gate.fast_field(el), "a password field reached the fast path"
++
++
++def test_normalize_drops_every_unicode_format_character():
++    """The contract the docstring describes, checked against the category
++    rather than against a list, so a Unicode update cannot quietly widen the
++    hole again."""
++    survivors = [
++        f"U+{c:04X}"
++        for c in range(sys.maxunicode + 1)
++        if unicodedata.category(chr(c)) == "Cf" and normalize("a" + chr(c) + "b") != "ab"
++    ]
++    assert survivors == [], f"{len(survivors)} format characters survive normalize(): {survivors[:8]}"
+diff --git a/tests/test_gate_typed_line.py b/tests/test_gate_typed_line.py
+index 218c4850118d5d2c69755894d4e47b6f7f41518a..3e1d429276551ba03b6f24867a284ad32ad5677b 100644
+--- a/tests/test_gate_typed_line.py
++++ b/tests/test_gate_typed_line.py
+@@ -224,3 +224,95 @@ def test_the_line_spans_the_session_not_one_gate(monkeypatch):
+     out, line = asyncio.run(go())
+     assert [v.action for v in out] == ["allow", "allow", "deny"], [(v.action, v.reason) for v in out]
+     assert out[-1].reason.endswith(TYPED_LINE_NOTE) and line.text == "sudo ls", "a denied Return leaves the line"
++
++
++# --- The caret may not be moved to assemble a command out of order ----------
++# The reconstruction above assumes every `type` appends to the end of the
++# line. Arrow keys, Home/End and PageUp/Down break that: a tail can be typed,
++# the caret sent back, and the head typed before it, so the field holds a
++# dangerous command while the time-ordered reconstruction reads as harmless.
++# The gate marks such a line unreconstructable and asks on Return (fail safe,
++# like an over-cap line), so the out-of-order command never runs unchecked.
++
++
++@pytest.mark.parametrize(
++    "lines, platform",
++    [
++        # Tail typed, caret sent home, head typed: the field holds "sudo ls".
++        (['type "do ls"', "press home", 'type "su"', "press return"], "macos"),
++        # The same with a left arrow instead of Home.
++        (['type "do ls"', "press left", 'type "su"', "press return"], "macos"),
++        # "rm -rf /" assembled from its tail and head.
++        (['type " -rf /"', "press home", 'type "rm"', "press return"], "macos"),
++        # Select back to the start with Shift+Home, then replace the line.
++        (['type "do ls"', "press shift+home", 'type "sudo ls"', "press return"], "macos"),
++        # Windows shell, out of order: the field holds "del /f /s /q *".
++        (['type "l /f /s /q *"', "press home", 'type "de"', "press return"], "windows"),
++    ],
++)
++def test_a_caret_move_stops_an_out_of_order_command(monkeypatch, lines, platform):
++    as_brain_host(monkeypatch, platform)
++    _, out = run(lines, platform=platform)
++    # The security property: a moved caret must never leave the committing
++    # Return at "allow"; the reconstruction can no longer clear it.
++    assert out[-1][0] in ("confirm", "deny"), out
++
++
++@pytest.mark.parametrize(
++    "key",
++    ["home", "end", "left", "right", "up", "down", "pageup", "pagedown"],
++)
++def test_a_caret_key_in_a_pending_line_asks_on_return(monkeypatch, key):
++    as_brain_host(monkeypatch, "macos")
++    _, out = run(['type "echo hi"', f"press {key}", 'type "x"', "press return"])
++    assert out[-1][0] == "confirm" and "caret moved" in out[-1][1], out
++
++
++def test_a_caret_move_before_any_text_does_not_make_typing_ask(monkeypatch):
++    # Nothing is being reconstructed yet, so moving the caret first and then
++    # typing a plain line stays allowed.
++    as_brain_host(monkeypatch, "macos")
++    g, out = run(["press home", 'type "hello world"', "press return"])
++    assert [a for a, _ in out] == ["allow", "allow", "allow"], out
++    assert not g.typed_disturbed
++
++
++def test_a_disturbed_line_still_denies_when_the_pieces_spell_the_command(monkeypatch):
++    # Escalation only: when the time-ordered reconstruction itself matches a
++    # deny rule, the deny stands even though the caret moved (no fragment is
++    # dangerous alone, so the deny comes from the reconstructed line).
++    as_brain_host(monkeypatch, "macos")
++    _, out = run(['type "su"', "press home", 'type "do ls"', "press return"])
++    assert out[-1][0] == "deny" and out[-1][1].endswith(TYPED_LINE_NOTE), out
++
++
++def test_a_committed_return_clears_the_caret_disturbance(monkeypatch):
++    as_brain_host(monkeypatch, "macos")
++    g = SafetyGate(platform="macos")
++    asyncio.run(g.finalize(parse_line('type "ab"'), Verdict("allow")))
++    asyncio.run(g.finalize(parse_line("press home"), Verdict("allow")))
++    assert g.typed_disturbed, "a caret move in a pending line marks it"
++    asyncio.run(g.finalize(parse_line("press return"), Verdict("allow")))
++    assert not g.typed_disturbed and g.typed_line == "", "a run Return starts a clean line"
++
++
++def test_disturbed_only_escalates(monkeypatch):
++    as_brain_host(monkeypatch, "macos")
++    g = SafetyGate(platform="macos")
++    g.typed_line = "do ls"
++    g.typed_disturbed = True
++    ret = parse_line("press return")
++    assert g.ordered_verdict(ret, Verdict("deny", "x")).reason == "x", "a deny is never softened"
++    v = g.ordered_verdict(ret, Verdict("allow"))
++    assert v.action == "confirm" and "caret moved" in v.reason, "an allow is raised to a question"
++
++
++def test_moves_caret_recognizes_caret_keys_under_modifiers():
++    assert SafetyGate._moves_caret(parse_line("press home"))
++    assert SafetyGate._moves_caret(parse_line("press cmd+left"))
++    assert SafetyGate._moves_caret(parse_line("press shift+home"))
++    assert SafetyGate._moves_caret(parse_line("hold left"))
++    # Tab leaves the field and escape cancels: neither builds the line here.
++    assert not SafetyGate._moves_caret(parse_line("press tab"))
++    assert not SafetyGate._moves_caret(parse_line("press escape"))
++    assert not SafetyGate._moves_caret(parse_line('type "a"'))
+diff --git a/tests/test_latin_lookalikes.py b/tests/test_latin_lookalikes.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..5796218b87cc358b8fb73b99c3a985d91a91cdcd
+--- /dev/null
++++ b/tests/test_latin_lookalikes.py
+@@ -0,0 +1,98 @@
++"""Latin-block letters drawn as plain ASCII ones read as those letters.
++
++decide/local.py folds Cyrillic and Greek lookalikes into a second copy of the
++text, so "Ѕеnd" reads as Send. The Latin block holds letters with the same
++shapes, and those were not folded: `pɑssword` (U+0251 LATIN SMALL LETTER
++ALPHA) read as neither a risk word nor a sensitive field, while `pаssword`
++with the Cyrillic twin of the same glyph read as both.
++
++gate.fast_name_ok makes that worse rather than better: it refuses a name that
++mixes Latin with Cyrillic, and these letters are Latin by name, so they go
++straight through the script check and the fast path acts with no decider call
++and no confirmation.
++"""
++
++from __future__ import annotations
++
++import unicodedata
++
++import pytest
++
++from freefall.decide.local import _LOOKALIKES, readings, risky
++from freefall.safety.gate import fast_name_ok
++
++# The pairs this test is about, written as (lookalike, the ASCII letter).
++PAIRS = [
++    ("\u0251", "a"),
++    ("\u0261", "g"),
++    ("\u0269", "i"),
++    ("\u026a", "i"),
++    ("\u0131", "i"),
++    ("\u0237", "j"),
++    ("\u025b", "e"),
++    ("\u0254", "o"),
++    ("\u1d00", "a"),
++    ("\u0299", "b"),
++    ("\u1d04", "c"),
++    ("\u1d05", "d"),
++    ("\u1d07", "e"),
++    ("\u0262", "g"),
++    ("\u029c", "h"),
++    ("\u1d0a", "j"),
++    ("\u1d0b", "k"),
++    ("\u029f", "l"),
++    ("\u1d0d", "m"),
++    ("\u0274", "n"),
++    ("\u1d0f", "o"),
++    ("\u1d18", "p"),
++    ("\u0280", "r"),
++    ("\u1d1b", "t"),
++    ("\u1d1c", "u"),
++    ("\u1d20", "v"),
++    ("\u1d21", "w"),
++    ("\u028f", "y"),
++    ("\u1d22", "z"),
++]
++
++
++def spoof(text: str, table: dict[str, str]) -> str:
++    return "".join(table.get(c, c) for c in text)
++
++
++@pytest.mark.parametrize("ch,plain", PAIRS)
++def test_each_one_is_a_latin_letter_the_folds_leave_alone(ch, plain) -> None:
++    # Why they slip past: Latin by name, so fast_name_ok's script check takes
++    # them, and NFKC does not fold them, so normalize leaves them as they are.
++    assert unicodedata.name(ch).startswith("LATIN")
++    assert unicodedata.normalize("NFKC", ch).casefold() == ch
++    assert ord(ch) in _LOOKALIKES and _LOOKALIKES[ord(ch)] == plain
++
++
++@pytest.mark.parametrize("word", ["pay now", "transfer", "change password", "make payment", "send message"])
++def test_a_spoofed_risk_word_is_still_a_risk_word(word) -> None:
++    table = {ch: plain for ch, plain in PAIRS}
++    spoofed = spoof(word, {v: k for k, v in [(c, p) for c, p in PAIRS]})
++    assert risky(word), word  # the plain spelling, unchanged
++    if spoofed == word:
++        pytest.skip("no letter in this word has a lookalike here")
++    assert risky(spoofed), spoofed
++    assert word in readings(spoofed), readings(spoofed)
++    assert table  # the pairs are the only source of the spelling
++
++
++@pytest.mark.parametrize("name", ["password", "wallet address", "login name", "bank account", "card number"])
++def test_a_spoofed_field_name_does_not_get_the_fast_path(name) -> None:
++    spoofed = spoof(name, {v: k for k, v in [(c, p) for c, p in PAIRS]})
++    assert not fast_name_ok(name), name
++    assert not fast_name_ok(spoofed), spoofed
++
++
++def test_plain_text_is_unchanged() -> None:
++    # The fold applies to a copy only, so ordinary names and words keep their
++    # verdicts and nothing new becomes risky.
++    for ok in ("Full name", "Subject", "Search", "Note", "City", "Message", "Title", "Quantity"):
++        assert fast_name_ok(ok), ok
++        assert not risky(ok), ok
++    for word in ("send", "delete", "pay now"):
++        assert risky(word), word
++    assert readings("Send")[0] == "send"
+diff --git a/tests/test_mcp_require_app.py b/tests/test_mcp_require_app.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..6bd79c1ced00327d18314f7e2b98df215951744e
+--- /dev/null
++++ b/tests/test_mcp_require_app.py
+@@ -0,0 +1,61 @@
++"""The MCP caller can require an app even for reads and dry runs."""
++
++import asyncio
++from pathlib import Path
++from types import SimpleNamespace
++from unittest.mock import AsyncMock, Mock
++
++import pytest
++from mcp.shared.memory import create_connected_server_and_client_session
++
++from freefall import cli, mcp
++from ws_test_server import socket_dir
++
++
++@pytest.mark.parametrize("http", [[], ["--http", "127.0.0.1:8766"]])
++@pytest.mark.parametrize("flags", [[], ["--require-app"]])
++def test_cli_passes_policy_to_both_transports(monkeypatch, http, flags):
++    server = Mock(run_streamable_http_async=AsyncMock())
++    build = Mock(return_value=server)
++    monkeypatch.setattr(mcp, "build", build)
++    assert cli.main(["mcp", *http, *flags]) == 0
++    assert build.call_args.args[0].require_app is bool(flags)
++
++
++def test_missing_brain_returns_tool_errors_without_starting_a_local_session(monkeypatch):
++    async def run():
++        with socket_dir() as tmp:
++            monkeypatch.setattr(mcp, "socket_path", lambda _: Path(tmp) / "absent")
++            monkeypatch.setattr(mcp, "load_config", lambda: pytest.fail("attempted local fallback"))
++            server = mcp.build(mcp.Bridge(require_app=True))
++            async with create_connected_server_and_client_session(server) as client:
++                for tool in ("freefall_observe", "freefall_tasks"):
++                    result = await client.call_tool(tool, {})
++                    assert result.isError
++                    assert "--require-app" in result.content[0].text
++
++    asyncio.run(run())
++
++
++def test_require_app_rechecks_each_call_and_preserves_brain_errors(monkeypatch):
++    async def run():
++        # Simulate the Windows control channel so we can also exercise a stale endpoint token.
++        monkeypatch.setattr(mcp, "sys", SimpleNamespace(platform="win32"))
++        monkeypatch.setattr(mcp, "socket_path", lambda _: "unused")
++        monkeypatch.setattr(mcp, "load_config", lambda: pytest.fail("attempted local fallback"))
++        reader = asyncio.StreamReader()
++        writer = Mock(drain=AsyncMock())
++        bridge = mcp.Bridge(require_app=True)
++        monkeypatch.setattr(bridge, "_open_windows", AsyncMock(return_value=(reader, writer, "test")))
++        for reply in (b'{"offline":true}', b'{"value":[]}', b'{"error":"unauthorized"}', b'{"error":"busy"}'):
++            reader.feed_data(reply + b"\n")
++        with pytest.raises(ValueError, match="--require-app"):
++            await bridge.call("run_task", text="describe the window", mode="dry-run")
++        assert await bridge.call("tasks") == []
++        with pytest.raises(ValueError, match="--require-app"):
++            await bridge.call("observe")
++        with pytest.raises(ValueError, match="busy"):
++            await bridge.call("tasks")
++        assert bridge.local is None
++
++    asyncio.run(run())
+diff --git a/tests/test_mcp_tool_errors.py b/tests/test_mcp_tool_errors.py
+index a3740bfe2d0ca8aaaea774121c6770d8176c8dcc..0d32b947f29ed5867631930cad8da45d3fe3285f 100644
+--- a/tests/test_mcp_tool_errors.py
++++ b/tests/test_mcp_tool_errors.py
+@@ -9,12 +9,14 @@ wrong, and never as a stack.
+ from __future__ import annotations
+ 
+ import asyncio
++import json
+ 
+ import pytest
+ from mcp.shared.memory import create_connected_server_and_client_session
+ 
+ from freefall.mcp import build
+ from test_server import client
++from test_task_updates import session
+ 
+ BAD_CALLS = [
+     ("freefall_run_task", {"text": ""}),
+@@ -57,3 +59,23 @@ def test_point_says_the_instruction_is_missing():
+ 
+     text = asyncio.run(run())
+     assert "instruction" in text and "invalid command batch" not in text
++
++
++def test_status_does_not_coerce_other_values_to_an_existing_task_id():
++    async def run():
++        async with session() as s, create_connected_server_and_client_session(build(s)) as c:
++            task = s.tasks.add("first")
++            assert task.id == 1
++            name = "freefall_task_status"
++            tool = next(tool for tool in (await c.list_tools()).tools if tool.name == name)
++            assert tool.inputSchema["properties"]["id"]["type"] == "integer"
++            for key in (1, "1", "0001", "0" * 5000 + "1"):
++                result = await c.call_tool(name, {"id": key})
++                assert not result.isError and json.loads(result.content[0].text)["task_id"] == 1
++            for key in (True, 1.0, 1.5, "+1", " 1", "0_1", "1.0", "１", 0, -1, 2**63, "9" * 20):
++                result = await c.call_tool(name, {"id": key})
++                assert result.isError and "id" in error_text(result), repr(key)
++            # The SDK may reject oversized JSON numbers before argument validation.
++            assert (await c.call_tool(name, {"id": "9" * 5000})).isError
++
++    asyncio.run(run())
+diff --git a/tests/test_model_errors.py b/tests/test_model_errors.py
+index ab1cc0d2459a4f98fee653cb715b3a6d1037431b..35ee2b9e68caa71a3e9d4a999b94682c7391fb47 100644
+--- a/tests/test_model_errors.py
++++ b/tests/test_model_errors.py
+@@ -132,6 +132,21 @@ def test_error_text_names_the_host_and_hides_urls():
+     assert error_text(ProviderError("HTTP 500 from api.example.com")) == "HTTP 500 from api.example.com"
+ 
+ 
++@pytest.mark.parametrize(
++    "url, shown",
++    [
++        ("http://[::1]:11434/v1/chat?key=abc", "http://[::1]:11434/…"),
++        ("https://[2001:db8::1]/v1", "https://[2001:db8::1]/…"),
++        ("ws://user:pw" + AT + "[::1]:9000", "ws://[::1]:9000"),
++        ("http://127.0.0.1:11434/v1", "http://127.0.0.1:11434/…"),
++    ],
++)
++def test_error_text_keeps_the_brackets_of_an_ipv6_host(url, shown):
++    # Without them "http://::1:11434" reads as no host at all, and a local
++    # server on [::1] cannot be told from its port in the error.
++    assert error_text(RuntimeError(f"cannot reach {url} now")) == f"RuntimeError: cannot reach {shown} now"
++
++
+ def test_error_text_scrubs_before_cutting(monkeypatch):
+     # From public #276 (5aranx): a key at the cut-off is never half visible.
+     monkeypatch.setenv("OPENAI_API_KEY", FAKE_KEY)
+diff --git a/tests/test_public_dict_urls.py b/tests/test_public_dict_urls.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..5774ac48ce97ad43cc97d4ad668fdb03c1b0684e
+--- /dev/null
++++ b/tests/test_public_dict_urls.py
+@@ -0,0 +1,70 @@
++"""`public_dict` is the config as it goes into a run log, so it holds no secret.
++
++Its docstring says "Config for logs. Contains env var names only, never
++values", and tests/test_providers.py:201 already holds that for key env vars.
++A URL field is the gap: it carries its credential inline, and point/dexter.py
++refuses exactly that shape, but only after cli.py has logged the dict.
++"""
++
++from __future__ import annotations
++
++import json
++
++import pytest
++
++from freefall.config import Config
++from freefall.point.dexter import check_url
++
++SECRET = "hunter2"
++WITH_CREDENTIAL = f"wss://alice:{SECRET}@pointer.example.com/ws"
++
++
++@pytest.mark.parametrize("field", ["pointer", "dexter_url"])
++def test_a_url_credential_is_not_in_the_logged_config(field: str) -> None:
++    cfg = Config()
++    setattr(cfg, field, WITH_CREDENTIAL if field == "dexter_url" else f"dexter:{WITH_CREDENTIAL}")
++    dumped = json.dumps(cfg.public_dict())
++    assert SECRET not in dumped, f"{field} put the password in the log"
++    # The host stays: it is what makes the line worth logging.
++    assert "pointer.example.com" in dumped
++
++
++def test_the_same_url_is_refused_later(monkeypatch) -> None:
++    # The control, and the reason this matters: the project already treats
++    # this shape as a secret, one step too late.
++    monkeypatch.delenv("FREEFALL_DEXTER_KEY", raising=False)
++    with pytest.raises(Exception, match="must not carry a user or password"):
++        check_url(WITH_CREDENTIAL)
++
++
++@pytest.mark.parametrize(
++    "value",
++    [
++        "wss://pointer.example.com/ws",
++        "dexter:wss://host:8080/ws",
++        "http://127.0.0.1:8178/v1",
++        "openai:gpt-6-luna",
++        "",
++    ],
++)
++def test_an_ordinary_value_is_logged_unchanged(value: str) -> None:
++    # A port is not a password: nothing here may be touched.
++    cfg = Config()
++    cfg.pointer = value
++    assert cfg.public_dict()["pointer"] == value
++
++
++def test_every_other_field_is_untouched() -> None:
++    # The control: the dict is otherwise exactly what it was.
++    plain, scrubbed = Config(), Config()
++    scrubbed.pointer = f"dexter:{WITH_CREDENTIAL}"
++    a, b = plain.public_dict(), scrubbed.public_dict()
++    assert {k: v for k, v in a.items() if k != "pointer"} == {k: v for k, v in b.items() if k != "pointer"}
++
++
++def test_a_credential_in_any_url_shaped_field_is_scrubbed() -> None:
++    # Not a list of field names: any string value that looks like a URL is
++    # covered, so a field added later is covered too.
++    cfg = Config()
++    cfg.stt = f"openai-compatible:{WITH_CREDENTIAL}"
++    assert SECRET not in json.dumps(cfg.public_dict())
+diff --git a/tests/test_sensitive_field_underscore.py b/tests/test_sensitive_field_underscore.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..5d715684e2fcd3b0ff121f097086ac0aca08bc44
+--- /dev/null
++++ b/tests/test_sensitive_field_underscore.py
+@@ -0,0 +1,78 @@
++"""A field named `ssh_key` names a key, so the fast path must not take it.
++
++`risky()` already reads an underscore as a space, for the reason in its own
++docstring: "it is a word character, so the word boundary never found the word
++in an accessibility id such as `send_button`, the only name an unlabelled icon
++button has". SENSITIVE_FIELD is matched through `readings()`, which does not
++do that, and it ends in `\b(pin|key|keys|id|ids|dob|otp)\b`.
++"""
++
++from __future__ import annotations
++
++import pytest
++
++from freefall.decide.local import readings
++from freefall.safety.gate import SENSITIVE_FIELD, fast_name_ok
++from freefall.tasks.routines import Routine, RoutineError
++
++
++def sensitive(name: str) -> bool:
++    return any(SENSITIVE_FIELD.search(r) for r in readings(name))
++
++
++# Underscore-joined names whose spaced spelling is already caught.
++SECRETS = [
++    "ssh_key",
++    "pin_entry",
++    "my_pin",
++    "encryption_key",
++    "signing_key",
++    "api_keys",
++    "customer_id",
++    "backup_otp",
++    "date_of_birth_dob",
++]
++
++# Names with no sensitive word in them, underscore or not. These must keep
++# taking the fast path, or every icon button costs a decider call.
++ORDINARY = [
++    "search_field",
++    "compose_window",
++    "sidebar_toggle",
++    "monkey_bars",
++    "turnkey_solution",
++    "donkey",
++    "midwifery",
++    "Search",
++    "Subject",
++    "new_tab",
++]
++
++
++@pytest.mark.parametrize("name", SECRETS)
++def test_an_underscored_secret_name_is_sensitive(name: str) -> None:
++    assert sensitive(name), f"{name!r} reads as nothing sensitive"
++
++
++@pytest.mark.parametrize("name", SECRETS)
++def test_an_underscored_secret_name_does_not_take_the_fast_path(name: str) -> None:
++    assert not fast_name_ok(name), f"the fast path types into {name!r} with no check"
++
++
++@pytest.mark.parametrize("name", ORDINARY)
++def test_an_ordinary_name_still_takes_the_fast_path(name: str) -> None:
++    assert not sensitive(name), f"{name!r} now reads as sensitive"
++    assert fast_name_ok(name), f"{name!r} lost the fast path"
++
++
++@pytest.mark.parametrize("name", ["ssh_key", "my_pin"])
++def test_a_routine_holding_one_is_refused(name: str) -> None:
++    plan = {"request": f"fill the {name} field", "target": "Safari", "steps": ["press return"]}
++    with pytest.raises(RoutineError):
++        Routine.read(plan, "routine")
++
++
++def test_the_spaced_spelling_was_always_caught() -> None:
++    # The control: the words themselves were never the problem.
++    for name in ("ssh key", "my pin", "encryption key"):
++        assert sensitive(name)
+diff --git a/tests/test_server.py b/tests/test_server.py
+index d6e9b8af0c213eb1d8caaf676650422b33c30133..be0d342e92fdccaf38296dc74f311cd55127c68e 100644
+--- a/tests/test_server.py
++++ b/tests/test_server.py
+@@ -355,7 +355,7 @@ def test_sdk_tools():
+             create_connected_server_and_client_session(build(s)) as c,
+         ):
+             tools = (await c.list_tools()).tools
+-            assert len(tools) == 9 and all(t.description and t.inputSchema for t in tools)
++            assert len(tools) == 10 and all(t.description and t.inputSchema for t in tools)
+             assert (await c.call_tool("freefall_observe", {})).content[1].mimeType == "image/jpeg"
+             assert (await c.call_tool("freefall_set_mode", {"mode": "drive"})).isError
+             q = dict(name="ok", kind="predicate", instructions="Ready?")
+diff --git a/tests/test_stream_repeats.py b/tests/test_stream_repeats.py
+index 2ca3065d1e20dbdde396a663cb76b5593b8f9881..8faa3d9158965deadfa2984f7c08a90fd7d9be1e 100644
+--- a/tests/test_stream_repeats.py
++++ b/tests/test_stream_repeats.py
+@@ -6,7 +6,7 @@ import asyncio
+ 
+ import pytest
+ 
+-from freefall.brain.stream_guard import StreamGuard
++from freefall.brain.stream_guard import MAX_PENDING, StreamGuard
+ from freefall.live.base import LiveEvent
+ from freefall.providers.base import Delta
+ from freefall.providers.fake import FakeProvider, unreliable
+@@ -56,6 +56,32 @@ def test_the_same_offset_with_other_text_is_not_trusted():
+     assert text == "click 1 1\n" and g.diverged
+ 
+ 
++@pytest.mark.parametrize("short_first", [True, False])
++def test_matching_fragments_at_a_gap_keep_the_longest_once(short_first):
++    prefix, tail = 'say "', 'café"\n'
++    parts = [Delta(tail[:3], len(prefix)), Delta(tail, len(prefix))]
++    if not short_first:
++        parts.reverse()
++    text, g = _through(parts)
++    assert text == "" and g.missing == 1 and g.diverged is None
++    assert g.feed(Delta(prefix, 0)) == prefix + tail
++    assert g.feed(parts[0]) == ""
++    assert g.text == prefix + tail and g.missing == 0 and g.diverged is None
++
++
++def test_conflicting_pending_fragments_still_stop_the_stream():
++    text, g = _through([Delta("cat", 5), Delta("carpet", 5), Delta('say "', 0)])
++    assert text == "" and g.diverged and g.missing == 0
++
++
++def test_extending_a_pending_fragment_needs_no_extra_slot():
++    text, g = _through([Delta("x", i) for i in range(1, MAX_PENDING + 1)])
++    assert text == "" and g.missing == MAX_PENDING
++    assert g.feed(Delta("xy", MAX_PENDING)) == ""
++    assert g.feed(Delta("a", 0)) == "a" + "x" * MAX_PENDING + "y"
++    assert g.missing == 0 and g.diverged is None
++
++
+ def test_a_gap_that_never_fills_holds_back_what_follows():
+     text, g = _through([Delta("click 1 1\n", 0), Delta("click 3 3\n", 20)])
+     assert text == "click 1 1\n" and g.missing == 1
+@@ -71,6 +97,24 @@ def test_plain_text_passes_through_including_intended_repeats():
+     assert text == "scroll 1 1 0 300\nscroll 1 1 0 300\n"
+ 
+ 
++def test_empty_deltas_do_not_diverge_or_count_as_repeats():
++    # Empty Delta ahead of a gap must not conflict with a real chunk at the same offset
++    text, g = _through([
++        Delta("click 1 1\n", 0),
++        Delta("", 20),
++        Delta("click 3 3\n", 20),
++        Delta("", 20),
++        Delta("click 2 2\n", 10),
++    ])
++    assert text == "click 1 1\nclick 2 2\nclick 3 3\n"
++    assert g.diverged is None and g.missing == 0 and g.reordered == 1 and g.repeats == 0
++
++    # Empty Delta at or before the current cursor must not increment repeats
++    text2, g2 = _through([Delta("click 1 1\n", 0), Delta("", 10), Delta("", 0)])
++    assert text2 == "click 1 1\n"
++    assert g2.diverged is None and g2.repeats == 0 and g2.missing == 0
++
++
+ def test_pending_chunks_are_bounded():
+     g = StreamGuard()
+     for i in range(300):
+@@ -122,6 +166,20 @@ def test_a_reply_that_starts_over_with_another_plan_stops_the_turn():
+     assert "started over with different lines" in feedback
+ 
+ 
++@pytest.mark.parametrize("tail, clicks", [("", 1), ("click 300", 1), ("click 300 4", 2), ("click 300 400", 2)])
++def test_only_flush_a_line_confirmed_by_the_latest_attempt(tail, clicks):
++    class Restarting(FakeProvider):
++        async def stream(self, messages, **kw):
++            yield Delta("click 100 200\nclick 300 4", 0)
++            yield Delta("click 100 200\n" + tail, 0, attempt=1)
++
++    brain, _, backend, _ = _live(PLAN, max_turns=1)
++    brain.provider = Restarting()
++    asyncio.run(brain.run("search"))
++    assert _clicks(backend) == clicks
++    assert any("unfinished line" in msg for msg in brain.feedback) == (clicks == 1)
++
++
+ def test_lines_after_a_lost_chunk_never_run():
+     class Lossy(FakeProvider):
+         async def stream(self, messages, **kw):
+diff --git a/tests/test_unreadable_reply_retry.py b/tests/test_unreadable_reply_retry.py
+index 8d91cd8d71ff6a60676d83f1cd1b7dd37fcb152c..38e71470d1186d0c42f229b6ffe6c03b13e62589 100644
+--- a/tests/test_unreadable_reply_retry.py
++++ b/tests/test_unreadable_reply_retry.py
+@@ -54,6 +54,17 @@ def turn_of(call) -> str:
+     return text[text.rindex("Turn ") :].split(".")[0]
+ 
+ 
++def test_an_unreadable_retry_keeps_the_previous_turns_feedback():
++    result, provider, _ = run("frobnicate 1 2\n", ProviderError(PARSE), 'done "ok"\n', max_turns=3)
++    assert result.status == "done"
++    assert len(provider.calls) == 3
++    previous = "Your last reply had no valid command lines"
++    assert previous in provider.calls[1]["messages"][1].content
++    retried = provider.calls[2]["messages"][1].content
++    assert retried.count(previous) == 1
++    assert "could not be read by the model server" in retried
++
++
+ def test_the_parse_error_is_recognised_and_nothing_else_is():
+     assert unreadable_reply(ProviderError(PARSE))
+     assert unreadable_reply(ProviderError("ollama error: qwen tool call parsing failed"))
+diff --git a/tests/test_voice_local.py b/tests/test_voice_local.py
+index 867e43ac08a1d647d21c26ee3699d260e9c5baf1..e2290f0fb79018ec276c5d05d75379c5b6adc4d5 100644
+--- a/tests/test_voice_local.py
++++ b/tests/test_voice_local.py
+@@ -229,6 +229,36 @@ def test_local_stt_url_must_be_loopback():
+     assert any("refused" in n for n in serve_notes(cfg))
+ 
+ 
++def test_local_stt_url_errors_never_echo_credentials():
++    secret = "s3cr3t-whisper-token"
++    for bad in (
++        f"http://user:{secret}@127.0.0.1:8178/v1",
++        f"ftp://user:{secret}@127.0.0.1:8178/v1",
++        f"http://user:{secret}@127.0.0.1:notaport/v1",
++        f"http://user:{secret}@192.168.1.20:8178/v1",
++        f"ftp://127.0.0.1:8178/v1?api_key={secret}",
++        f"http://127.0.0.1:notaport/v1?token={secret}",
++    ):
++        with pytest.raises(LocalURLError) as info:
++            loopback_url(bad)
++        assert secret not in str(info.value), bad
++        assert info.value.__cause__ is None, bad
++
++        probed = asyncio.run(probe_local(bad))
++        assert probed.startswith("REFUSED"), bad
++        assert secret not in probed, bad
++
++        cfg = Config(stt="whisper-local")
++        cfg.base_urls["whisper-local"] = bad
++        notes = serve_notes(cfg)
++        assert any("refused" in n for n in notes), bad
++        assert all(secret not in n for n in notes), bad
++
++        line, fix = voice_check(cfg)
++        assert "REFUSED" in line and secret not in line, bad
++        assert fix is not None and secret not in fix, bad
++
++
+ def test_cleartext_override_never_lets_local_stt_leave_the_mac(monkeypatch):
+     """FREEFALL_ALLOW_CLEARTEXT_BASE_URL relaxes the general provider URL
+     check; voice that stays on this Mac keeps its own loopback-only rule."""
