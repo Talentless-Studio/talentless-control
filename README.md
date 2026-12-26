@@ -22,7 +22,24 @@ Changes 3 lines, 62 UTF-8 bytes
 
 Change the second list in the script. An identical list yields a single line. A large change returns the entire list. The example measures the text of these fictional controls, including LF separators. Images, prompt overhead, inference cost and elapsed time are outside this measurement.
 
-**Where it breaks.** IDs must stay attached to controls. A new app or window needs a fresh baseline. Reusing an ID for a different record can make a replacement look like an edit. Can you reduce that failure to two short lists? Share the invented lists and the result you expected.
+## A rename and a replacement look identical
+
+Run `python3 identity.py`. Both examples start with `#1 Inbox` and `#2 Draft`. In the next snapshot the second button says “Review”.
+
+| What happened to the record | Text diff | With a stable record key |
+| --- | --- | --- |
+| Same draft, new name | `~ #2 button "Review"` | Renamed at #2 |
+| Another draft now occupies #2 | `~ #2 button "Review"` | Added at #2, removed from #2 |
+
+A control reference tells you where the label appeared. To tell these histories apart the caller must supply an independent record key that is unique and stable within the same list. In [identity.py](identity.py), `compare` matches those keys before checking positions and labels. Missing or duplicate keys require a fresh read. Start a new baseline when the window, account or list changes.
+
+The output describes observations. An “added” and a “removed” at the same slot describe one replacement. Treat them as a single observation when deciding what to do next. This example leaves the original [Freefall-derived function](demo.py) untouched. The [tests](test_identity.py) also cover a reorder and a replacement that keeps the label.
+
+```sh
+python3 -m unittest -v test_identity
+```
+
+See the same problem in a browser in [Snapshot lab](https://github.com/Talentless-Studio/talentless-browser).
 
 The full Mac client, input controller and MCP server are outside this example. Credit to the Freefall contributors. See [MIT license](LICENSE).
 
