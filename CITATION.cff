@@ -1,0 +1,14 @@
+cff-version: 1.2.0
+message: "If you use this work, please cite it as below."
+title: "Talentless Control"
+abstract: "Our macOS fork of Freefall for agents, with an example: out of thirty controls the agent gets the three lines that changed, not the whole screen again. Fork of walidboulanouar/freefall, see CREDITS.md."
+authors:
+  - name: "Talentless Studio"
+    website: "https://talentless.studio/en/"
+    city: "Almaty"
+    country: "KZ"
+repository-code: "https://github.com/Talentless-Studio/talentless-control"
+url: "https://talentless.studio/en/open-source/"
+license: MIT
+version: 0.1.0
+date-released: 2026-12-24
